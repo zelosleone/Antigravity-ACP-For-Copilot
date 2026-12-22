@@ -56,6 +56,8 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
 
   /** Starts the server and makes a session for the first chat, which also reads the current models. */
   start(): void {
+    // VS Code only asks for the models once it hears of a change, so without this the saved ones would stay hidden.
+    this.changed.fire();
     void this.refresh();
   }
 

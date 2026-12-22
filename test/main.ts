@@ -3,7 +3,8 @@
 // extension. VSCODE names an executable to use instead of downloading the newest stable VS Code. A
 // regular expression given as an argument runs only the tests whose names match it.
 import { downloadAndUnzipVSCode, resolveCliArgsFromVSCodeExecutablePath, runTests } from '@vscode/test-electron';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -12,6 +13,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { Gemini } from './gemini.js';
 
 const SKILLS = 60;
+const START_MS = 180_000;
 const root = resolve(import.meta.dirname, '../..');
 const { name, publisher } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { name: string; publisher: string };
 // Short, because VS Code puts a socket in there, and the system limits the length of its path.
@@ -22,6 +24,8 @@ const user = join(dir, 'u ş');
 const workspace = join(dir, 'w ş');
 const storage = join(user, 'User', 'globalStorage', `${publisher}.${name}`.toLowerCase());
 const profile = ['--user-data-dir', user, '--extensions-dir', extensions];
+const copilot = join(root, 'out', 'test', 'copilot');
+const launchArgs = [workspace, ...profile, '--enable-proposed-api=test.copilot-stand-in', `--log=${publisher}.${name}:trace`];
 const results = join(dir, 'results.txt');
 
 function write(file: string, content: string | object): void {
@@ -51,8 +55,11 @@ function fillWorkspace(): void {
   }
 }
 
+function variables(part: string, gemini: string): Record<string, string> {
+  return { AGY_PART: part, AGY_DIR: dir, AGY_STORAGE: storage, AGY_RESULTS: results, AGY_ONLY: process.argv[2] ?? '', GEMINI_API_KEY: 'none', GOOGLE_GEMINI_BASE_URL: gemini };
+}
+
 async function run(vscode: string, part: string, gemini: string): Promise<void> {
-  const copilot = join(root, 'out', 'test', 'copilot');
   writeFileSync(results, `\n${part}\n`);
   // VS Code has a lot to say itself.
   const output = new Writable({
@@ -66,12 +73,23 @@ async function run(vscode: string, part: string, gemini: string): Promise<void> 
     reuseMachineInstall: true,
     extensionDevelopmentPath: copilot,
     extensionTestsPath: join(copilot, 'suite.js'),
-    extensionTestsEnv: { AGY_PART: part, AGY_DIR: dir, AGY_STORAGE: storage, AGY_RESULTS: results, AGY_ONLY: process.argv[2] ?? '', GEMINI_API_KEY: 'none', GOOGLE_GEMINI_BASE_URL: gemini },
+    extensionTestsEnv: variables(part, gemini),
     stdout: output,
     stderr: output,
-    launchArgs: [workspace, ...profile, '--enable-proposed-api=test.copilot-stand-in', `--log=${publisher}.${name}:trace`],
+    launchArgs,
   });
   await done.finally(() => console.log(readFileSync(results, 'utf8')));
+}
+
+// VS Code keeps nothing for its next start while it runs tests. Here it starts as it does for users; the
+// stand-in runs the tests by itself and closes it.
+async function start(vscode: string, part: string, gemini: string): Promise<void> {
+  writeFileSync(results, `\n${part}\n`);
+  const args = [...launchArgs, '--extensionDevelopmentPath', copilot, '--no-sandbox', '--disable-updates', '--disable-workspace-trust', '--skip-welcome'];
+  await once(spawn(vscode, args, { env: { ...process.env, ...variables(part, gemini), AGY_ALONE: '1' }, stdio: 'ignore', timeout: START_MS }), 'exit');
+  const text = readFileSync(results, 'utf8');
+  console.log(text);
+  if (!text.endsWith('Done.\n')) throw new Error(`Not all of ${part} passed.`);
 }
 
 // Every server has to go when its window does.
@@ -108,6 +126,8 @@ try {
   await run(vscode, 'signedOut', address);
   signIn();
   await run(vscode, 'chats', address);
+  await start(vscode, 'beforeRestart', address);
+  await start(vscode, 'afterRestart', address);
   await checkLeftovers();
   console.log('\nAll tests passed.');
 } catch (error) {

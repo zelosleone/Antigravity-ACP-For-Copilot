@@ -11,11 +11,13 @@ type Message = vscode.LanguageModelChatRequestMessage;
 const SYSTEM_ROLE = 3 as vscode.LanguageModelChatMessageRole;
 const IMAGE_TYPES: readonly string[] = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 const IMAGE_CHARS = 6000;
-// Copilot's background compaction forks the agent prompt and appends a summary request to it.
-const COMPACTION_MARKERS = ['compacted', '<summary>'];
+// Copilot compacts a chat by sending its prompt once more with a request for a summary at the end, worded
+// one way in VS Code's "Local" chats and another in its "Copilot" ones.
+const COMPACTION = /compacted[^]*<summary>|summary of the conversation so far[^]*compacted/;
 const REPLAY_NOTE =
   'This conversation started in an earlier session that has ended. Its transcript follows, with tool calls ' +
   'and results shown as text for reference only. Continue from where it stops and call tools normally.';
+const MISSED_NOTE = 'The conversation went on without you since your last reply. The tool calls below have already run, with these results.';
 
 export interface ChatRequest {
   system: string;
@@ -29,7 +31,7 @@ export interface ChatRequest {
   prompt: Block[];
   /** Everything before the new content, replayed when no live session holds it. */
   history: readonly Message[];
-  /** A side request (background compaction), sent along with the chat's next one, which goes on in the live session. */
+  /** A side request (compaction). The chat's next one may come at the same time, and goes on in the live session. */
   fork: boolean;
 }
 
@@ -37,26 +39,35 @@ export function parseRequest(messages: readonly Message[]): ChatRequest {
   const chat = messages.filter((message) => message.role !== SYSTEM_ROLE);
   const last = chat.findLastIndex(isAssistant);
   const { results, extra } = splitTail(chat.slice(last + 1));
-  const lastMessage = chat[last];
-  return {
-    system: messages.filter((message) => message.role === SYSTEM_ROLE).map(textOf).join('\n\n'),
-    assistantCount: chat.filter(isAssistant).length,
-    lastCalls: lastMessage ? callIds(lastMessage) : [],
-    lastText: lastMessage ? textOf(lastMessage) : '',
-    results: results.size > 0 ? results : undefined,
-    prompt: extra,
-    history: chat.slice(0, last + 1),
-    fork: isCompaction(extra),
-  };
+  const system = messages.filter((message) => message.role === SYSTEM_ROLE).map(textOf).join('\n\n');
+  return { system, ...upTo(chat, last), results, prompt: extra, fork: isCompaction(extra) };
+}
+
+/**
+ * The request as it is to a session that gave the chat's nth reply. What the chat has gained since then without
+ * it becomes text: Copilot makes a call of its own when a background command or subagent has finished, and
+ * another model may have answered in between.
+ */
+export function seenAfter(request: ChatRequest, replies: number): ChatRequest {
+  const { history } = request;
+  const reply = [...history.keys()].filter((i) => isAssistant(history[i]))[replies - 1];
+  if (reply === undefined || reply === history.length - 1) return request;
+  const seen = upTo(history, reply);
+  const own = (part: unknown) => part instanceof vscode.LanguageModelToolResultPart && seen.lastCalls.includes(part.callId);
+  const missed = history.slice(reply + 1);
+  const { results } = splitTail(missed.map((message) => ({ ...message, content: message.content.filter(own) })));
+  const others = missed.map((message) => ({ ...message, content: message.content.filter((part) => !own(part)) }));
+  const text = transcript('missed_messages', MISSED_NOTE, others, request.results);
+  return { ...request, ...seen, results, prompt: [{ type: 'text', text }, ...request.prompt] };
 }
 
 /** The opening message of a new session: Copilot's instructions, tools the model can't see otherwise, the replayed history, then the new content. */
 export function firstPrompt(request: ChatRequest, mode: PermissionMode, moreTools: string): Block[] {
-  const history = request.history.length > 0 ? transcript(request) : '';
+  const history = request.history.length > 0 ? transcript('conversation_history', REPLAY_NOTE, request.history, request.results) : '';
   return [instructions(request.system, mode), moreTools, history].flatMap(textBlocks).concat(nonEmpty(request.prompt));
 }
 
-/** The new content for a copy of the chat's session, which still waits on the results if there are any. */
+/** The new content for a copy of the chat's session, which may still wait on the results if there are any. */
 export function asidePrompt({ history, results, prompt }: ChatRequest): Block[] {
   return [...textBlocks(results ? renderResults(results, callNames(history)) : ''), ...nonEmpty(prompt)];
 }
@@ -116,6 +127,13 @@ function partChars(part: unknown): number {
   return isImage(part) ? IMAGE_CHARS : 0;
 }
 
+/** How far the chat is with this message as its last, the reply before the new content. */
+function upTo(chat: readonly Message[], last: number): Pick<ChatRequest, 'assistantCount' | 'lastCalls' | 'lastText' | 'history'> {
+  const history = chat.slice(0, last + 1);
+  const reply = history.at(-1);
+  return { assistantCount: history.filter(isAssistant).length, lastCalls: reply ? callIds(reply) : [], lastText: reply ? textOf(reply) : '', history };
+}
+
 function isAssistant(message: Message): boolean {
   return message.role === vscode.LanguageModelChatMessageRole.Assistant;
 }
@@ -132,19 +150,18 @@ function callIds(message: Message): string[] {
 }
 
 // Copilot sends one user message per tool result, sometimes followed by extra user text.
-function splitTail(tail: readonly Message[]): { results: Map<string, Block[]>; extra: Block[] } {
+function splitTail(tail: readonly Message[]): { results?: Map<string, Block[]>; extra: Block[] } {
   const results = new Map<string, Block[]>();
   const extra: Block[] = [];
   for (const part of tail.flatMap((message) => message.content)) {
     if (part instanceof vscode.LanguageModelToolResultPart) results.set(part.callId, resultBlocks(part.content));
     else pushBlock(extra, part);
   }
-  return { results, extra };
+  return { results: results.size > 0 ? results : undefined, extra };
 }
 
 function isCompaction(extra: Block[]): boolean {
-  const text = extra.map((block) => (block.type === 'text' ? block.text : '')).join('');
-  return COMPACTION_MARKERS.every((marker) => text.includes(marker));
+  return COMPACTION.test(extra.map((block) => (block.type === 'text' ? block.text : '')).join(''));
 }
 
 function resultBlocks(content: readonly unknown[]): Block[] {
@@ -172,11 +189,11 @@ function isImage(part: unknown): part is DataPart {
   return DataPartClass !== undefined && part instanceof DataPartClass && IMAGE_TYPES.includes(part.mimeType);
 }
 
-function transcript({ history, results }: ChatRequest): string {
-  const names = callNames(history);
-  const turns = history.map((message) => renderTurn(message, names));
+function transcript(tag: string, note: string, messages: readonly Message[], results?: Map<string, Block[]>): string {
+  const names = callNames(messages);
+  const turns = messages.map((message) => renderTurn(message, names));
   if (results) turns.push(`<user>\n${renderResults(results, names)}\n</user>`);
-  return `<conversation_history>\n${REPLAY_NOTE}\n\n${turns.filter(Boolean).join('\n\n')}\n</conversation_history>`;
+  return `<${tag}>\n${note}\n\n${turns.filter(Boolean).join('\n\n')}\n</${tag}>`;
 }
 
 /** The name of the tool behind each call. */

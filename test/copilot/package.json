@@ -6,6 +6,9 @@
   "engines": {
     "vscode": "^1.105.0"
   },
+  "activationEvents": [
+    "*"
+  ],
   "main": "./suite.js",
   "enabledApiProposals": [
     "languageModelSystem",

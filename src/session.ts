@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import { AgentError, type Agent, type SessionHandler } from './agent.js';
 import { errorResult, type Bridge, type BridgeEntry, type CallToolResult, type Tool, type ToolHost } from './bridge.js';
-import { asidePrompt, firstPrompt, modeNote, nonEmpty, resultsWithPrompt, textBlocks, toToolResult, type Block, type ChatRequest } from './convert.js';
+import { asidePrompt, firstPrompt, modeNote, nonEmpty, resultsWithPrompt, seenAfter, textBlocks, toToolResult, type Block, type ChatRequest } from './convert.js';
 import { fit, MESSAGE_BYTES, RESULT_BYTES } from './fit.js';
 import { saveText, type Toolset } from './home.js';
 import { optionOf, type Choice, type Model, type SessionOptions } from './models.js';
@@ -94,12 +94,12 @@ type CopilotCall = NonNullable<ReturnType<typeof copilotCall>>;
  * Antigravity's own three-minute limit on tool calls never comes into play.
  */
 export class Session implements SessionHandler, ToolHost {
+  id = '';
   state: State = 'busy';
   responses = 0;
   lastCalls: string[] = [];
   lastText = '';
   lastActive = Date.now();
-  private id = '';
   private settings: SessionSettings;
   /** The server's settings for this session: its models, their efforts and the ones it is on. */
   private options: SessionOptions;
@@ -135,8 +135,10 @@ export class Session implements SessionHandler, ToolHost {
    * with other built-in tools needs a session on the other server, from the next turn on.
    */
   continues(request: ChatRequest, { agent, conversation }: SessionContext): boolean {
-    if (request.fork || !this.sameChat(request, conversation)) return false;
-    return request.results ? this.awaits(request) : this.idleAfter(request) && agent === this.context.agent;
+    // Only the chat's id tells for sure that the request is this chat, a few messages later.
+    const seen = conversation && conversation === this.conversation ? seenAfter(request, this.responses) : request;
+    if (request.fork || !this.sameChat(seen, conversation)) return false;
+    return seen.results ? this.awaits(seen) : this.idleAfter(seen) && agent === this.context.agent;
   }
 
   /** Whether this session has the chat a side request belongs to, whatever it is doing at the moment. */
@@ -163,17 +165,18 @@ export class Session implements SessionHandler, ToolHost {
     // Nothing ever follows up on a request with no chat and no tools (other extensions' one-off calls), so
     // its session goes as soon as it has answered.
     this.oneShot = !this.context.conversation && this.settings.tools.length === 0;
-    if (resumed) this.send([...this.notes(saved.mode), ...nonEmpty(request.prompt)]);
+    if (resumed) this.send([...this.notes(saved.mode), ...nonEmpty(seenAfter(request, saved.responses).prompt)]);
     else this.send(firstPrompt(request, this.settings.mode, this.catalog.news(this.settings.tools)));
   }
 
-  /** Answers a side request, which nothing follows up on either: in a copy of the session that has the chat, else like a new chat. */
+  /** Answers a side request, which nothing follows up on either: in a copy of the chat's session, open or saved, else like a new chat. */
   async beginAside(request: ChatRequest, origin: Session | undefined): Promise<void> {
     this.oneShot = true;
-    const copied = origin !== undefined && (await this.join(origin.id, await this.context.bridge.add(), true));
+    const source = origin ?? this.savedFor(request);
+    const copied = source !== undefined && (await this.join(source.id, await this.context.bridge.add(), true));
     if (!copied) await this.open(request);
     await this.adjust();
-    this.send(copied ? asidePrompt(request) : firstPrompt(request, this.settings.mode, ''));
+    this.send(copied ? asidePrompt(seenAfter(request, source.responses)) : firstPrompt(request, this.settings.mode, ''));
   }
 
   /** Continues a turn with its tool results, or takes a new one. */
@@ -181,13 +184,15 @@ export class Session implements SessionHandler, ToolHost {
     this.state = 'busy';
     this.lastActive = Date.now();
     this.saved.put(this.key, undefined);
-    this.context.log.info(`${settings.choice.model}: continuing with ${request.results ? 'tool results' : 'a new turn'}`);
+    const { results, prompt } = seenAfter(request, this.responses);
+    this.responses = request.assistantCount;
+    this.context.log.info(`${settings.choice.model}: continuing with ${results ? 'tool results' : 'a new turn'}`);
     const { mode, choice } = this.settings;
     // The model stays the same until the turn ends.
-    this.settings = request.results ? { ...settings, choice } : settings;
-    if (request.results) return this.deliver(resultsWithPrompt(request.results, [...this.notes(mode), ...request.prompt]));
+    this.settings = results ? { ...settings, choice } : settings;
+    if (results) return this.deliver(resultsWithPrompt(results, [...this.notes(mode), ...prompt]));
     await this.adjust();
-    this.send([...this.notes(mode), ...nonEmpty(request.prompt)]);
+    this.send([...this.notes(mode), ...nonEmpty(prompt)]);
   }
 
   /** Streams one Copilot response: until Antigravity waits on one of Copilot's tools or its turn ends. */
@@ -266,7 +271,7 @@ export class Session implements SessionHandler, ToolHost {
   // The session prepared in the background if there is one, even one still being made, else a new one.
   private async open(request: ChatRequest): Promise<void> {
     const { agent, cwd, log } = this.context;
-    const kind = request.fork ? 'one-off session for background compaction' : 'session';
+    const kind = request.fork ? 'one-off session for compaction' : 'session';
     const spare = await this.spares.take(agent, cwd)?.catch(() => undefined);
     const prepared = spare !== undefined && (await this.join(spare.id, spare.entry));
     log.info(`${this.settings.choice.model}: new ${kind}${prepared ? ' (prepared)' : ''}, replaying ${request.history.length} earlier messages`);
@@ -326,8 +331,8 @@ export class Session implements SessionHandler, ToolHost {
 
   private savedFor(request: ChatRequest): Saved | undefined {
     const saved = this.key ? this.saved.get(this.key) : undefined;
-    if (!saved || request.results || saved.cwd !== this.context.cwd || saved.toolset !== this.context.agent.toolset) return undefined;
-    return saved.responses === request.assistantCount && saved.lastText.trim() === request.lastText.trim() ? saved : undefined;
+    if (!saved || saved.cwd !== this.context.cwd || saved.toolset !== this.context.agent.toolset) return undefined;
+    return endsWith(seenAfter(request, saved.responses), saved) ? saved : undefined;
   }
 
   // Antigravity's own tools, as the permission mode has it.
@@ -432,8 +437,7 @@ export class Session implements SessionHandler, ToolHost {
   }
 
   private idleAfter(request: ChatRequest): boolean {
-    const sameReply = request.lastCalls.length === 0 && request.lastText.trim() === this.lastText.trim();
-    return this.state === 'idle' && sameReply;
+    return this.state === 'idle' && endsWith(request, this);
   }
 
   private settle(reply: Reply, progress: Progress): void {
@@ -696,6 +700,11 @@ function reportUsage(progress: Progress, used: number): void {
 function thinkingPart(text: string): vscode.LanguageModelResponsePart | undefined {
   const Part = (vscode as { LanguageModelThinkingPart?: new (value: string) => vscode.LanguageModelResponsePart }).LanguageModelThinkingPart;
   return Part ? new Part(text) : undefined;
+}
+
+// Whether the chat's last reply is the one a session ended its last turn with.
+function endsWith({ assistantCount, lastCalls, lastText }: ChatRequest, session: Pick<Saved, 'responses' | 'lastText'>): boolean {
+  return assistantCount === session.responses && lastCalls.length === 0 && lastText.trim() === session.lastText.trim();
 }
 
 // Each chat's latest activity across its sessions; sessions without a chat id stand alone.

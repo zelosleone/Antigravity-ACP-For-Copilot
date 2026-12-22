@@ -5,7 +5,7 @@ Use your Google Antigravity plan's models in GitHub Copilot Chat, and in [Lodest
 > Also from the same developer: [Lodestar](https://marketplace.visualstudio.com/items?itemName=DenizhanDaklr.lodestar) walks you through how code works, explains anything you hover, and reviews your changes on any model in VS Code, including this extension's. 3 free runs included, then $5 one-time.
 
 1. Pick an Antigravity model in the Copilot Chat model picker. The first time, the extension downloads the server (about 120 MB; on Windows, where Google doesn't compress it, about 330 MB) and asks you to sign in with Google.
-2. Next to the model, pick the thinking effort and the permissions.
+2. Next to the model, pick the thinking effort and the permissions. VS Code's new "Copilot" chats don't show the permissions there: run **Chat: Manage Language Models**, right-click the model and pick them under **Permissions**.
 
 Models, effort levels and context windows all come from the server. Copilot keeps its own agent, tools, approvals and diffs; Gemini is the model behind them.
 

@@ -12,16 +12,19 @@ import type { Server } from '../../src/runtime.js';
 import { definitions, SAVED_FILE, script, stringsIn, textOf, type GeminiRequest, type Step } from '../gemini.js';
 import { Chat, copilotTools, heard, image, tool, user, type Settings, type Tool } from './chat.js';
 
-const { AGY_PART = '', AGY_DIR = '', AGY_STORAGE = '', AGY_RESULTS = '', AGY_ONLY = '' } = process.env;
+const { AGY_PART = '', AGY_DIR = '', AGY_STORAGE = '', AGY_RESULTS = '', AGY_ONLY = '', AGY_ALONE } = process.env;
 const VENDOR = 'antigravity-acp';
 // The first start downloads the server.
 const START_MS = 180_000;
 const TEST_MS = 60_000;
 const REPLAY = '<conversation_history>';
-const COMPACT = 'The conversation has to be compacted. Answer in <summary> tags. ';
+// How VS Code's "Local" chats and its "Copilot" ones ask for a summary to go on from.
+const COMPACT = 'The conversation has grown too large for the context window and must be compacted now. Output your summary wrapped in <summary> and </summary> tags. ';
+const COMPACT_COPILOT = 'Please create a detailed summary of the conversation so far. The history is being compacted so moving forward, all conversation history will be removed. ';
 const DOT = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 const workspace = vscode.workspace.workspaceFolders?.[0].uri.fsPath ?? '';
 let models: vscode.LanguageModelChat[] = [];
+let announced = false;
 
 const parts: Record<string, Record<string, () => Promise<void>>> = {
   signedOut: {
@@ -232,6 +235,33 @@ const parts: Record<string, Record<string, () => Promise<void>>> = {
       assert.match(text, /Here is what I did\./);
       assert.equal(chat.calls.length, 1);
     },
+    'catches up on what the chat gained without it': async () => {
+      const { Assistant } = vscode.LanguageModelChatMessage;
+      const result = (id: string, text: string) => user([new vscode.LanguageModelToolResultPart(id, [new vscode.LanguageModelTextPart(text)])]);
+      const chat = new Chat(models[0], copilotTools());
+      // "Copilot" chats read the output of a finished background command by themselves, as if the model had asked for it.
+      const finish = (id: string, words: string) =>
+        chat.messages.push(user(`<system_notification>${id} has completed.</system_notification> ${words}`), Assistant([new vscode.LanguageModelToolCallPart(id, 'read_bash', { shellId: id })]), result(id, `Output of ${id}.`));
+      await chat.ask(script({ say: 'Two commands are running.' }));
+      finish('one', script({ say: 'One is done.' }));
+      const { text } = await chat.send(chat.messages);
+      assert.equal(text, 'One is done.');
+      chat.messages.push(Assistant(text), user(script({ use: [['read_file', { path: 'x' }]] }, { say: 'Read.' })));
+      const { calls } = await chat.send(chat.messages);
+      chat.messages.push(Assistant(calls), result(calls[0].callId, 'Contents of x.'));
+      finish('two', '');
+      assert.equal((await chat.send(chat.messages)).text, 'Read.');
+      // The user may also have asked another model something, even before a restart.
+      chat.messages.push(Assistant('Read.'), user('And you?'), Assistant('The other answer.'));
+      for (const pid of servers()) killTree(pid);
+      await until(() => servers().length === 0, 5000);
+      assert.equal(await chat.ask(script({ say: 'I see.' })), 'I see.');
+      const requests = await heard();
+      for (const request of requests) assert.ok(!told(request).includes(REPLAY));
+      const last = requests.at(-1);
+      for (const words of ['Output of one.', 'Contents of x.', 'Output of two.', 'The other answer.']) assert.equal(JSON.stringify(last?.contents).split(words).length, 2, words);
+      assert.deepEqual(said(last), ['Two commands are running.', 'One is done.', 'Read.']);
+    },
     'compacts a chat on the side': async () => {
       const chat = new Chat(models[0], copilotTools());
       chat.messages.push(user(script({ use: [['read_file', { path: 'x' }]] }, { say: 'Read.' })));
@@ -254,6 +284,23 @@ const parts: Record<string, Record<string, () => Promise<void>>> = {
       const next = [...chat.messages, user(script({ say: 'Second.' }))];
       const [summary, reply] = await Promise.all([chat.send([...next, user(COMPACT + script({ say: '<summary>x</summary>' }))]), chat.send(next)]);
       assert.deepEqual([summary.text, reply.text], ['<summary>x</summary>', 'Second.']);
+      for (const request of await heard()) assert.ok(!told(request).includes(REPLAY));
+    },
+    'compacts a "Copilot" chat': async () => {
+      const chat = new Chat(models[0], copilotTools());
+      const compact = async (messages: vscode.LanguageModelChatMessage[]) => {
+        assert.equal((await chat.send([...messages, user(COMPACT_COPILOT + script({ say: 'Summary.' }))])).text, 'Summary.');
+      };
+      // In the middle of a turn, without the call that is running.
+      const run = async () => {
+        await compact(chat.messages.slice(0, -1));
+        return 'Contents.';
+      };
+      assert.equal(await chat.ask(script({ use: [['read_file', { path: 'x' }]] }, { use: [['read_file', { path: 'y' }]] }, { say: 'Read.' }), run), 'Read.');
+      // Or when the user types /compact, maybe long after the chat's session was closed.
+      for (const pid of servers()) killTree(pid);
+      await until(() => servers().length === 0, 5000);
+      await compact(chat.messages);
       for (const request of await heard()) assert.ok(!told(request).includes(REPLAY));
     },
     'runs a subagent in the middle of a turn': async () => {
@@ -287,12 +334,38 @@ const parts: Record<string, Record<string, () => Promise<void>>> = {
       assert.ok(said(last).includes('Before.'));
     },
   },
+
+  beforeRestart: {
+    'starts a chat that goes on after a restart': async () => {
+      assert.equal(await lasting().ask(script({ say: 'Before.' })), 'Before.');
+    },
+  },
+
+  afterRestart: {
+    // VS Code's model picker only shows models it has heard of, and doesn't ask for any.
+    'tells VS Code of its models after a restart': () => until(() => announced, 30_000),
+    'goes on with a chat after a restart': async () => {
+      await loadModels();
+      const chat = lasting();
+      chat.messages = [user(script({ say: 'Before.' })), vscode.LanguageModelChatMessage.Assistant('Before.')];
+      assert.equal(await chat.ask(script({ say: 'After.' })), 'After.');
+      const last = (await heard()).at(-1);
+      assert.ok(!told(last).includes(REPLAY));
+      assert.deepEqual(said(last), ['Before.']);
+    },
+  },
 };
 
-/** VS Code calls this; it throws when a test failed. */
+/** VS Code calls this before it starts the extension under test. */
+export function activate(): void {
+  vscode.lm.onDidChangeChatModels(() => (announced = true));
+  if (AGY_ALONE) void run().then(() => note('Done.'), (error: unknown) => note(String(error))).finally(() => vscode.commands.executeCommand('workbench.action.quit'));
+}
+
+/** VS Code calls this when it runs tests; it throws when one failed. */
 export async function run(): Promise<void> {
   if (AGY_PART === 'signedOut') await until(() => installed() !== undefined, START_MS);
-  else await loadModels();
+  else if (AGY_PART !== 'afterRestart') await loadModels();
   let failed = 0;
   for (const [name, test] of Object.entries(parts[AGY_PART]).filter(([name]) => new RegExp(AGY_ONLY).test(name))) {
     const started = Date.now();
@@ -311,6 +384,13 @@ export async function run(): Promise<void> {
 async function loadModels(): Promise<void> {
   await until(async () => (models = await vscode.lm.selectChatModels({ vendor: VENDOR })).length > 0, START_MS);
   note(`models: ${models.map(({ id, maxInputTokens }) => `${id} ${maxInputTokens}`).join(', ')}`);
+}
+
+/** The chat from before the restart that goes on after it. */
+function lasting(): Chat {
+  const chat = new Chat(models[0], copilotTools());
+  chat.id = 'lasting';
+  return chat;
 }
 
 function chatOn(model: vscode.LanguageModelChat, settings: Settings, tools: Tool[] = copilotTools()): Chat {
