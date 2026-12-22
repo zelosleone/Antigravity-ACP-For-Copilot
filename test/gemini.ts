@@ -90,7 +90,9 @@ export class Gemini {
     // The server also has the model name chats and the like, with no tools.
     if (request.tools.length > 0) this.requests.push(request);
     const step = stepOf(request);
-    if (step.wait) await sleep(step.wait);
+    if (step.wait) await sleep(step.wait, undefined, { ref: false });
+    // The server hung up meanwhile, as it does when the user stops the chat.
+    if (response.destroyed) return;
     if (step.fail) return respond(response, { error: { code: step.fail, message: `Refused with ${step.fail}.`, status: 'INVALID_ARGUMENT' } }, step.fail);
     const parts = partsOf(step, request);
     appendFileSync(this.log, `${JSON.stringify({ request: JSON.parse(text), parts })}\n`);

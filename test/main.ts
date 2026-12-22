@@ -16,9 +16,10 @@ const root = resolve(import.meta.dirname, '../..');
 const { name, publisher } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as { name: string; publisher: string };
 // Short, because VS Code puts a socket in there, and the system limits the length of its path.
 const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'agy-')));
-const user = join(dir, 'u');
 const extensions = join(dir, 'e');
-const workspace = join(dir, 'w');
+// Many users have a space in their name, or a letter that ASCII doesn't, and so do their folders.
+const user = join(dir, 'u ş');
+const workspace = join(dir, 'w ş');
 const storage = join(user, 'User', 'globalStorage', `${publisher}.${name}`.toLowerCase());
 const profile = ['--user-data-dir', user, '--extensions-dir', extensions];
 const results = join(dir, 'results.txt');
@@ -31,8 +32,9 @@ function write(file: string, content: string | object): void {
 function install(vscode: string): void {
   const windows = process.platform === 'win32';
   const [cli, ...args] = resolveCliArgsFromVSCodeExecutablePath(vscode, { reuseMachineInstall: true });
-  const all = [...args, ...profile, '--no-sandbox', '--install-extension', join(root, 'out', 'test', 'extension.vsix')];
-  const { status } = spawnSync(windows ? `"${cli}"` : cli, all, { shell: windows, stdio: 'inherit' });
+  const all = [cli, ...args, ...profile, '--no-sandbox', '--install-extension', join(root, 'out', 'test', 'extension.vsix')];
+  const [command, ...rest] = windows ? all.map((arg) => `"${arg}"`) : all;
+  const { status } = spawnSync(command, rest, { shell: windows, stdio: 'inherit' });
   if (status !== 0) throw new Error('Installing the extension failed.');
 }
 
@@ -81,12 +83,14 @@ async function checkLeftovers(): Promise<void> {
 }
 
 function leftovers(): string[] {
-  const runtime = join(storage, 'runtime');
-  const windows = process.platform === 'win32';
-  const listing = windows ? execFileSync('tasklist', ['/FO', 'CSV', '/NH']) : execFileSync('ps', ['-axww', '-o', 'pid=,args=']);
+  if (process.platform !== 'win32') return linesOf('ps', '-axww', '-o', 'pid=,args=').filter((line) => line.includes(dir) && line.includes('runtime'));
   // tasklist only knows the executables' names.
-  const marks = windows ? readdirSync(runtime, { recursive: true, encoding: 'utf8' }).filter((file) => file.endsWith('.exe')).map((file) => basename(file)) : [runtime];
-  return listing.toString().split('\n').filter((line) => marks.some((mark) => line.includes(mark)));
+  const names = readdirSync(join(storage, 'runtime'), { recursive: true, encoding: 'utf8' }).filter((file) => file.endsWith('.exe')).map((file) => basename(file));
+  return linesOf('tasklist', '/FO', 'CSV', '/NH').filter((line) => names.some((name) => line.includes(name)));
+}
+
+function linesOf(command: string, ...args: string[]): string[] {
+  return execFileSync(command, args).toString().split('\n');
 }
 
 function printLogs(): void {

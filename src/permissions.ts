@@ -1,5 +1,5 @@
 import type * as acp from '@agentclientprotocol/sdk';
-import { relative } from 'node:path';
+import { normalize, relative } from 'node:path';
 import * as vscode from 'vscode';
 
 /** How Antigravity's own tools are handled; Copilot's tools always go through Copilot. */
@@ -88,7 +88,12 @@ function account(call: acp.ToolCallUpdate, workspace: string): string {
 
 function paths(call: acp.ToolCallUpdate): string[] {
   const fromContent = (call.content ?? []).flatMap((item) => (item.type === 'diff' ? [item.path] : []));
-  return [...new Set([...(call.locations ?? []).map((location) => location.path), ...fromContent])];
+  return [...new Set([...(call.locations ?? []).map((location) => location.path), ...fromContent].map(fromUri))];
+}
+
+// On Windows the server has some paths the way they stand in a file:// address, as "/c:/Users/...".
+function fromUri(path: string): string {
+  return /^\/[a-zA-Z]:\//.test(path) ? normalize(path.slice(1)) : path;
 }
 
 function inside(dir: string, path: string): boolean {
