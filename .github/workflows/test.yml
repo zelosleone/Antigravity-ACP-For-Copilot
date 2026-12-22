@@ -1,0 +1,37 @@
+name: Test
+
+# The end-to-end tests on every platform: the packaged extension in the newest VS Code, running the
+# Antigravity ACP server in src/server.json, or the one given.
+on:
+  workflow_call:
+    inputs:
+      server:
+        description: Contents for src/server.json
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - if: inputs.server
+        env:
+          SERVER: ${{ inputs.server }}
+        run: echo "$SERVER" > src/server.json
+      - run: ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} npm test

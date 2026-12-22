@@ -2,6 +2,7 @@ import type { ContentBlock } from '@agentclientprotocol/sdk';
 import * as vscode from 'vscode';
 import type { CallToolResult } from './bridge.js';
 import { PERMISSION_MODES, type PermissionMode } from './permissions.js';
+import { PREFIX } from './tools.js';
 
 export type Block = Extract<ContentBlock, { type: 'text' | 'image' }>;
 type Message = vscode.LanguageModelChatRequestMessage;
@@ -10,7 +11,7 @@ type Message = vscode.LanguageModelChatRequestMessage;
 const SYSTEM_ROLE = 3 as vscode.LanguageModelChatMessageRole;
 const IMAGE_TYPES: readonly string[] = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 const IMAGE_CHARS = 6000;
-// Copilot's background compaction forks the agent prompt and appends a summary request after the tool results.
+// Copilot's background compaction forks the agent prompt and appends a summary request to it.
 const COMPACTION_MARKERS = ['compacted', '<summary>'];
 const REPLAY_NOTE =
   'This conversation started in an earlier session that has ended. Its transcript follows, with tool calls ' +
@@ -28,7 +29,7 @@ export interface ChatRequest {
   prompt: Block[];
   /** Everything before the new content, replayed when no live session holds it. */
   history: readonly Message[];
-  /** A side request (background compaction) that must not take over the live session it was forked from. */
+  /** A side request (background compaction), sent along with the chat's next one, which goes on in the live session. */
   fork: boolean;
 }
 
@@ -45,15 +46,23 @@ export function parseRequest(messages: readonly Message[]): ChatRequest {
     results: results.size > 0 ? results : undefined,
     prompt: extra,
     history: chat.slice(0, last + 1),
-    fork: results.size > 0 && isCompaction(extra),
+    fork: isCompaction(extra),
   };
 }
 
-/** The opening message of a new session: Copilot's instructions, the replayed history, then the new content. */
-export function firstPrompt(request: ChatRequest, mode: PermissionMode): Block[] {
-  const blocks: Block[] = [{ type: 'text', text: instructions(request.system, mode) }];
-  if (request.history.length > 0) blocks.push({ type: 'text', text: transcript(request.history, request.results) });
-  return [...blocks, ...nonEmpty(request.prompt)];
+/** The opening message of a new session: Copilot's instructions, tools the model can't see otherwise, the replayed history, then the new content. */
+export function firstPrompt(request: ChatRequest, mode: PermissionMode, moreTools: string): Block[] {
+  const history = request.history.length > 0 ? transcript(request) : '';
+  return [instructions(request.system, mode), moreTools, history].flatMap(textBlocks).concat(nonEmpty(request.prompt));
+}
+
+/** The new content for a copy of the chat's session, which still waits on the results if there are any. */
+export function asidePrompt({ history, results, prompt }: ChatRequest): Block[] {
+  return [...textBlocks(results ? renderResults(results, callNames(history)) : ''), ...nonEmpty(prompt)];
+}
+
+export function textBlocks(text: string): Block[] {
+  return text ? [{ type: 'text', text }] : [];
 }
 
 /** Tool results for a live session. Text Copilot added after them rides along with the last one. */
@@ -91,8 +100,9 @@ function instructions(system: string, mode: PermissionMode): string {
   return [
     '<copilot_instructions>',
     'You are the model behind GitHub Copilot Chat in VS Code. The instructions below come from Copilot and take ' +
-      `precedence over your defaults. Copilot's tools are available to you with a vscode_ prefix (Copilot's read_file is vscode_read_file). ${note} ` +
-      'Write your answer to the user as message text, since that is all they see of it: a tool such as vscode_task_complete never replaces it, ' +
+      `precedence over your defaults. Copilot's tools are available to you with the prefix ${PREFIX} (Copilot's read_file is ${PREFIX}read_file). ${note} ` +
+      'Of a result longer than 10 KB you get only the start, the end and the name of a file that has all of it. Your own read_file shows more of a file at once, so prefer it for long ones. ' +
+      `Write your answer to the user as message text, since that is all they see of it: a tool such as ${PREFIX}task_complete never replaces it, ` +
       'and a plain question or greeting gets a plain reply.',
     system,
     '</copilot_instructions>',
@@ -162,11 +172,17 @@ function isImage(part: unknown): part is DataPart {
   return DataPartClass !== undefined && part instanceof DataPartClass && IMAGE_TYPES.includes(part.mimeType);
 }
 
-function transcript(history: readonly Message[], results?: Map<string, Block[]>): string {
-  const names = new Map<string, string>();
+function transcript({ history, results }: ChatRequest): string {
+  const names = callNames(history);
   const turns = history.map((message) => renderTurn(message, names));
-  if (results) turns.push(`<user>\n${[...results].map(([id, blocks]) => renderResult(names.get(id), blocks)).join('\n')}\n</user>`);
+  if (results) turns.push(`<user>\n${renderResults(results, names)}\n</user>`);
   return `<conversation_history>\n${REPLAY_NOTE}\n\n${turns.filter(Boolean).join('\n\n')}\n</conversation_history>`;
+}
+
+/** The name of the tool behind each call. */
+function callNames(history: readonly Message[]): Map<string, string> {
+  const calls = history.flatMap((message) => message.content.filter((part) => part instanceof vscode.LanguageModelToolCallPart));
+  return new Map(calls.map((call) => [call.callId, call.name]));
 }
 
 function renderTurn(message: Message, names: Map<string, string>): string {
@@ -177,12 +193,13 @@ function renderTurn(message: Message, names: Map<string, string>): string {
 
 function renderPart(part: unknown, names: Map<string, string>): string {
   if (part instanceof vscode.LanguageModelTextPart) return part.value;
-  if (part instanceof vscode.LanguageModelToolCallPart) {
-    names.set(part.callId, part.name);
-    return `<tool_call name="${part.name}">${JSON.stringify(part.input)}</tool_call>`;
-  }
+  if (part instanceof vscode.LanguageModelToolCallPart) return `<tool_call name="${part.name}">${JSON.stringify(part.input)}</tool_call>`;
   if (part instanceof vscode.LanguageModelToolResultPart) return renderResult(names.get(part.callId), resultBlocks(part.content));
   return isImage(part) ? '[image]' : '';
+}
+
+function renderResults(results: Map<string, Block[]>, names: Map<string, string>): string {
+  return [...results].map(([id, blocks]) => renderResult(names.get(id), blocks)).join('\n');
 }
 
 function renderResult(name: string | undefined, blocks: Block[]): string {

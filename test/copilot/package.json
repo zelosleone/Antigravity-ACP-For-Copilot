@@ -1,0 +1,14 @@
+{
+  "name": "copilot-stand-in",
+  "publisher": "test",
+  "version": "0.0.0",
+  "description": "Talks to the extension the way Copilot Chat does, for the tests.",
+  "engines": {
+    "vscode": "^1.105.0"
+  },
+  "main": "./suite.js",
+  "enabledApiProposals": [
+    "languageModelSystem",
+    "languageModelThinkingPart"
+  ]
+}

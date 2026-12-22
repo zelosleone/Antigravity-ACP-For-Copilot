@@ -2,15 +2,14 @@ import type { McpServer } from '@agentclientprotocol/sdk';
 import { randomBytes } from 'node:crypto';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type * as vscode from 'vscode';
-import { peerProcess } from './processes.js';
 import { METHOD_NOT_FOUND, type RpcMessage } from './rpc.js';
 
-/** Antigravity shows these tools to the model as vscode_<name>. */
+/** The name of the tool server that gives Antigravity Copilot's tools. */
 export const SERVER_NAME = 'vscode';
 
 type Params = { protocolVersion?: string; name?: string; arguments?: Record<string, unknown> };
 
-// All the MCP the harness needs from a tool server.
+// All the MCP Antigravity needs from a tool server.
 const METHODS = new Map<string, (host: ToolHost | undefined, params: Params) => unknown>([
   ['initialize', (_host, params) => ({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: SERVER_NAME, version: '1.0.0' } })],
   ['tools/list', (host) => ({ tools: host?.tools() ?? [] })],
@@ -22,6 +21,7 @@ export interface Tool {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
 }
 
 export interface CallToolResult {
@@ -38,16 +38,11 @@ export interface ToolHost {
 export interface BridgeEntry {
   server: McpServer;
   attach(host: ToolHost): void;
-  /** The session's harness: the process that connects with its token, once it has. */
-  harness(): Promise<number | undefined> | undefined;
-  /** The server started a new harness for the session; it shows itself on its first connection. */
-  replaced(): void;
   remove(): void;
 }
 
 interface Slot {
   host?: ToolHost;
-  harness?: Promise<number | undefined>;
 }
 
 /**
@@ -59,7 +54,7 @@ export class Bridge implements vscode.Disposable {
   private readonly server = createServer((request, response) => void this.handle(request, response).catch(() => fail(response)));
   private port?: Promise<number>;
 
-  // Antigravity only connects at a session's first prompt, so a prepared session can wait unattached.
+  // Antigravity lists the tools when it opens a session; a prepared one has none until a chat takes it over.
   async add(): Promise<BridgeEntry> {
     const port = await (this.port ??= this.listen());
     const token = randomBytes(24).toString('hex');
@@ -74,8 +69,6 @@ export class Bridge implements vscode.Disposable {
     return {
       server,
       attach: (host) => (slot.host = host),
-      harness: () => slot.harness,
-      replaced: () => (slot.harness = undefined),
       remove: () => this.hosts.delete(token),
     };
   }
@@ -100,7 +93,6 @@ export class Bridge implements vscode.Disposable {
     if (request.url !== '/mcp' || request.method !== 'POST') return void response.writeHead(405).end();
     const slot = this.hosts.get(request.headers.authorization?.replace(/^Bearer /, '') ?? '');
     if (!slot) return void response.writeHead(401).end();
-    slot.harness ??= peerProcess(request.socket.remotePort);
     const message = JSON.parse(await body(request)) as RpcMessage;
     if (message.id === undefined) return void response.writeHead(202).end();
     const reply = await answer(slot.host, message);
@@ -123,12 +115,6 @@ async function body(request: IncomingMessage): Promise<string> {
 function fail(response: ServerResponse): void {
   if (!response.headersSent) response.writeHead(500);
   response.end();
-}
-
-/** Copilot's tool as an MCP tool. Copilot names and schemas pass through unchanged. */
-export function toMcpTool(tool: vscode.LanguageModelChatTool): Tool {
-  const schema = (tool.inputSchema ?? {}) as Record<string, unknown>;
-  return { name: tool.name, description: tool.description, inputSchema: { ...schema, type: 'object' } };
 }
 
 export function errorResult(text: string): CallToolResult {

@@ -1,17 +1,17 @@
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
-import { Agent, AgentError, type ModelChoice } from './agent.js';
+import { Agent, AgentError } from './agent.js';
 import { Bridge } from './bridge.js';
 import { charsOf, parseRequest } from './convert.js';
-import { pickMode, pickVariant, toModels, type AgyModel } from './models.js';
+import { toolsetOf, type Toolset } from './home.js';
+import { pickChoice, pickMode, toModels, type AgyModel, type Model } from './models.js';
 import type { PermissionMode } from './permissions.js';
-import { Sessions } from './session.js';
+import { Sessions, type SpareSetup } from './session.js';
 
 // The server's last model list and the context windows it reported, shown until it answers again.
-const CATALOG_KEY = 'antigravityAcp.catalog';
+const MODELS_KEY = 'antigravityAcp.models';
 const WINDOWS_KEY = 'antigravityAcp.windows';
-const LAST_MODEL_KEY = 'antigravityAcp.lastModel';
 const LAST_MODE_KEY = 'antigravityAcp.lastMode';
 const CHARS_PER_TOKEN = 4;
 const GOOGLE_SIGN_IN = 'oauth-personal';
@@ -27,10 +27,10 @@ type Options = vscode.ProvideLanguageModelChatResponseOptions & {
 export class AntigravityChatProvider implements vscode.LanguageModelChatProvider<AgyModel>, vscode.Disposable {
   private readonly changed = new vscode.EventEmitter<void>();
   readonly onDidChangeLanguageModelChatInformation = this.changed.event;
-  private readonly agent: Agent;
+  private readonly agents: Record<Toolset, Agent>;
   private readonly bridge = new Bridge();
   private readonly sessions: Sessions;
-  private choices: ModelChoice[];
+  private catalog: Model[];
   private models: AgyModel[];
   private refreshing?: Promise<void>;
   private prompting = false;
@@ -38,17 +38,19 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
   private signingIn = false;
   private awaySince?: number;
   private asleep = false;
-  private readonly timer = setInterval(() => this.sleepIfAway(), 60_000);
+  private readonly timer = setInterval(() => this.tidy(), 60_000);
 
   constructor(
     private readonly context: vscode.ExtensionContext,
     private readonly log: vscode.LogOutputChannel,
   ) {
     const version = String(context.extension.packageJSON.version);
-    this.agent = new Agent(context.globalStorageUri.fsPath, version, log, () => this.lastModel);
-    this.sessions = new Sessions(context.globalState, this.agent, (choices) => this.setChoices(choices));
-    this.choices = context.globalState.get<ModelChoice[]>(CATALOG_KEY, []);
-    this.models = toModels(this.choices, this.windows);
+    const agent = (toolset: Toolset) => new Agent(context.globalStorageUri.fsPath, version, toolset, () => this.workspaceDir(), log);
+    // Each starts with the first chat that needs it, so normally only one runs.
+    this.agents = { copilot: agent('copilot'), antigravity: agent('antigravity') };
+    this.sessions = new Sessions(context.globalState, (models) => this.setCatalog(models));
+    this.catalog = context.globalState.get<Model[]>(MODELS_KEY, []);
+    this.models = toModels(this.catalog, this.windows);
     this.timer.unref();
   }
 
@@ -61,7 +63,7 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
     this.awaySince = focused ? undefined : Date.now();
     if (!focused || !this.asleep) return;
     this.asleep = false;
-    if (this.choices.length === 0) return;
+    if (this.catalog.length === 0) return;
     this.log.info('VS Code is back in focus; starting the server again.');
     this.start();
   }
@@ -81,12 +83,11 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
   ): Promise<void> {
     const request = parseRequest(messages);
     const config = options.modelConfiguration ?? options.configuration;
-    const settings = { model: pickVariant(model, config?.reasoningEffort), tools: options.tools ?? [], mode: pickMode(config?.permissionMode) };
-    this.remember(settings.model, settings.mode);
+    const settings = { choice: pickChoice(model, config?.reasoningEffort), tools: options.tools ?? [], mode: pickMode(config?.permissionMode) };
+    // The next chat's session is made for the same mode, so it can start right away.
+    if (settings.mode !== this.lastMode) void this.context.globalState.update(LAST_MODE_KEY, settings.mode);
     const context = {
-      agent: this.agent,
-      bridge: this.bridge,
-      cwd: this.workspaceDir(),
+      ...this.setup(settings.mode),
       system: request.system,
       conversation: conversationId(options),
       log: this.log,
@@ -114,11 +115,12 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
   /** Google's own sign-in page opens in the browser; the server keeps the tokens, never this extension. */
   async signIn(): Promise<void> {
     const title = 'Antigravity: finish signing in with Google in your browser';
+    const agent = this.agents[toolsetOf(this.lastMode)];
     this.signingIn = true;
     const done = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable: true }, async (_progress, token) => {
-      const cancel = token.onCancellationRequested(() => this.agent.restart());
+      const cancel = token.onCancellationRequested(() => agent.restart());
       try {
-        await this.agent.authenticate(await this.agent.signInMethod(GOOGLE_SIGN_IN));
+        await agent.authenticate(await agent.signInMethod(GOOGLE_SIGN_IN));
         return true;
       } catch (error) {
         if (token.isCancellationRequested) return false;
@@ -128,36 +130,35 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
         this.signingIn = false;
       }
     });
-    if (done) await this.refresh();
+    if (!done) return;
+    // The other server reads the new sign-in when it starts.
+    for (const other of Object.values(this.agents)) if (other !== agent) other.restart();
+    await this.refresh();
   }
 
   async signOut(): Promise<void> {
-    await this.agent.logout().catch((error: unknown) => this.log.warn(`Sign-out failed: ${String(error)}`));
+    await this.agents[toolsetOf(this.lastMode)].logout().catch((error: unknown) => this.log.warn(`Sign-out failed: ${String(error)}`));
     this.restart();
-    this.setChoices([]);
+    this.setCatalog([]);
   }
 
   restart(): void {
     this.sessions.closeAll();
-    this.agent.restart();
+    for (const agent of Object.values(this.agents)) agent.restart();
   }
 
+  // The server only lists its models to someone signed in.
   describe(): string {
-    const signedIn = authType(this.agent.home) === GOOGLE_SIGN_IN;
-    const version = this.agent.serverVersion;
-    return [`Antigravity: ${signedIn ? 'signed in with Google' : 'signed out'}`, version && `ACP server ${version}`].filter(Boolean).join(' · ');
+    const version = this.agents[toolsetOf(this.lastMode)].serverVersion;
+    return [`Antigravity: signed ${this.catalog.length > 0 ? 'in' : 'out'}`, version && `ACP server ${version}`].filter(Boolean).join(' · ');
   }
 
   dispose(): void {
     clearInterval(this.timer);
     this.sessions.dispose();
     this.bridge.dispose();
-    this.agent.dispose();
+    for (const agent of Object.values(this.agents)) agent.dispose();
     this.changed.dispose();
-  }
-
-  private get lastModel(): string | undefined {
-    return this.context.globalState.get<string>(LAST_MODEL_KEY);
   }
 
   private get lastMode(): PermissionMode {
@@ -168,31 +169,29 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
     return this.context.globalState.get<Record<string, number>>(WINDOWS_KEY, {});
   }
 
-  // The next chat's session is made with these, so it can start right away.
-  private remember(model: string, mode: PermissionMode): void {
-    if (model !== this.lastModel) void this.context.globalState.update(LAST_MODEL_KEY, model);
-    if (mode !== this.lastMode) void this.context.globalState.update(LAST_MODE_KEY, mode);
+  private setup(mode: PermissionMode): SpareSetup {
+    return { agent: this.agents[toolsetOf(mode)], bridge: this.bridge, cwd: this.workspaceDir() };
   }
 
   // A new session made ahead of time brings the server's current models.
   private async load(): Promise<void> {
     try {
-      await this.sessions.prepare({ bridge: this.bridge, cwd: this.workspaceDir(), model: this.lastModel, mode: this.lastMode }, true);
+      await this.sessions.prepare(this.setup(this.lastMode), true);
       this.log.info(`${this.describe()}: ${this.models.length} models`);
     } catch (error) {
       if (!(error instanceof AgentError && error.signedOut)) return this.log.warn(`Model refresh failed: ${String(error)}`);
       if (this.signingIn) return;
       // Signing in starts it again.
       this.restart();
-      this.setChoices([]);
+      this.setCatalog([]);
       void this.promptSetup();
     }
   }
 
-  private setChoices(choices: ModelChoice[]): void {
-    if (JSON.stringify(choices) === JSON.stringify(this.choices)) return;
-    this.choices = choices;
-    void this.context.globalState.update(CATALOG_KEY, choices);
+  private setCatalog(models: Model[]): void {
+    if (JSON.stringify(models) === JSON.stringify(this.catalog)) return;
+    this.catalog = models;
+    void this.context.globalState.update(MODELS_KEY, models);
     this.render();
   }
 
@@ -204,15 +203,18 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
 
   // Unchanged catalogs keep the same objects, so open picker menus stay put.
   private render(): void {
-    const models = toModels(this.choices, this.windows);
+    const models = toModels(this.catalog, this.windows);
     if (JSON.stringify(models) === JSON.stringify(this.models)) return;
     this.models = models;
     this.changed.fire();
   }
 
-  private sleepIfAway(): void {
+  // Frees memory nobody uses: a server without sessions, and everything while VS Code is in the background.
+  private tidy(): void {
+    const agents = Object.values(this.agents);
+    for (const agent of agents) if (agent.unused) agent.restart();
     const away = this.awaySince !== undefined && Date.now() - this.awaySince > AWAY_MS;
-    if (!away || !this.agent.started || this.sessions.running()) return;
+    if (!away || this.signingIn || !agents.some((agent) => agent.started) || this.sessions.running()) return;
     this.log.info('VS Code has been in the background for a while; stopping the server until it is back in focus.');
     this.asleep = true;
     this.restart();
@@ -242,16 +244,6 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
     const dir = join(this.context.globalStorageUri.fsPath, 'scratch');
     mkdirSync(dir, { recursive: true });
     return dir;
-  }
-}
-
-// The server records the chosen sign-in method (not the credentials) in its settings.
-function authType(home: string): string | undefined {
-  try {
-    const settings = JSON.parse(readFileSync(join(home, 'antigravity-acp', 'settings.json'), 'utf8')) as { auth?: { type?: string } };
-    return settings.auth?.type;
-  } catch {
-    return undefined;
   }
 }
 

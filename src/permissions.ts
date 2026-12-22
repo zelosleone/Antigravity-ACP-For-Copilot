@@ -32,26 +32,28 @@ export const PERMISSION_MODES: readonly { id: PermissionMode; label: string; des
   },
 ];
 
-// Built-in tools that Copilot's own replace (edits, commands, questions, subagents), by the names the
-// server's tool filter takes.
-const REPLACED_BY_COPILOT = ['run_command', 'create_file', 'edit_file', 'ask_question', 'start_subagent'];
 const FILE_KINDS: readonly string[] = ['edit', 'delete', 'move'];
-const VERBS: Record<string, string> = { read: 'Read', edit: 'Edited', delete: 'Deleted', move: 'Moved' };
+const VERBS: Record<string, { done: string; asked: string }> = {
+  read: { done: 'Read', asked: 'read' },
+  edit: { done: 'Edited', asked: 'edit' },
+  delete: { done: 'Deleted', asked: 'delete' },
+  move: { done: 'Moved', asked: 'move' },
+};
+// A checklist for Antigravity's own interface.
+const SILENT = 'update_steps';
+// Ends the turn, and takes the user's next message for the answer.
+const QUESTION = 'ask_question';
 const DETAIL_CHARS = 1200;
 
-/**
- * The server's own filter for its built-in tools, sent when a session is created or loaded. Turned off,
- * they also stay out of the prompt, so the model reads less and doesn't reach for them. An empty list
- * clears what a loaded session had.
- */
-export function toolFilter(mode: PermissionMode): { agy: { disabledTools: string[] } } {
-  return { agy: { disabledTools: mode === 'copilot' ? REPLACED_BY_COPILOT : [] } };
+/** The folder the user works in, and the server's own home. */
+export interface Places {
+  workspace: string;
+  home: string;
 }
 
 /** The answer to Antigravity's request to run one of its own tools. */
-export function decide(request: acp.RequestPermissionRequest, mode: PermissionMode, home: string): acp.RequestPermissionResponse | Promise<acp.RequestPermissionResponse> {
-  if (allowed(request.toolCall, mode, home)) return choose(request, 'allow_once');
-  return mode === 'copilot' ? choose(request, 'reject_once') : ask(request);
+export function decide(request: acp.RequestPermissionRequest, mode: PermissionMode, { workspace, home }: Places): acp.RequestPermissionResponse | Promise<acp.RequestPermissionResponse> {
+  return allowed(request.toolCall, mode, home) ? choose(request, 'allow_once') : ask(request, workspace);
 }
 
 export function choose(request: acp.RequestPermissionRequest, kind: acp.PermissionOptionKind): acp.RequestPermissionResponse {
@@ -59,39 +61,65 @@ export function choose(request: acp.RequestPermissionRequest, kind: acp.Permissi
   return option ? { outcome: { outcome: 'selected', optionId: option.optionId } } : { outcome: { outcome: 'cancelled' } };
 }
 
-/** A one-line account of a tool Antigravity runs itself, for the chat. */
-export function describe(call: acp.ToolCallUpdate, cwd: string): string {
-  const where = paths(call).map((path) => `\`${inside(cwd, path) ? relative(cwd, path) : path}\``);
-  const title = oneLine(call.title ?? 'a tool');
-  if (call.kind === 'execute') return `Ran \`${title}\``;
-  const verb = where.length > 0 ? VERBS[call.kind ?? ''] : undefined;
-  return verb ? `${verb} ${where.join(', ')}` : title;
+/** Whether an answer lets the tool run. */
+export function permits(request: acp.RequestPermissionRequest, { outcome }: acp.RequestPermissionResponse): boolean {
+  return outcome.outcome === 'selected' && request.options.some((option) => option.optionId === outcome.optionId && option.kind.startsWith('allow'));
 }
 
-export function paths(call: acp.ToolCallUpdate): string[] {
+/** What the chat shows of a tool Antigravity runs itself: a line, or the question it asks. Undefined for what is internal. */
+export function describe(call: acp.ToolCallUpdate, { workspace, home }: Places): string | undefined {
+  // Its plans, task lists and notes live in its own home.
+  if (call.name === SILENT || paths(call).some((path) => inside(home, path))) return undefined;
+  return call.name === QUESTION ? questions(call.rawInput) : `> ${account(call, workspace)}`;
+}
+
+/** What the chat shows of a tool the user refused; Antigravity ends the turn there without a word. */
+export function refusal(call: acp.ToolCallUpdate, { workspace }: Places): string {
+  return `> Not allowed to ${wish(call, workspace)}`;
+}
+
+function account(call: acp.ToolCallUpdate, workspace: string): string {
+  if (call.kind === 'execute') return `Ran \`${titleOf(call)}\``;
+  if (call.kind === 'search') return `Searched ${titleOf(call)}`;
+  const where = files(call, workspace).map((file) => `\`${file}\``);
+  const verb = VERBS[call.kind ?? ''];
+  return verb && where.length > 0 ? `${verb.done} ${where.join(', ')}` : `Used \`${call.name ?? titleOf(call)}\``;
+}
+
+function paths(call: acp.ToolCallUpdate): string[] {
   const fromContent = (call.content ?? []).flatMap((item) => (item.type === 'diff' ? [item.path] : []));
   return [...new Set([...(call.locations ?? []).map((location) => location.path), ...fromContent])];
 }
 
-export function inside(dir: string, path: string): boolean {
+function inside(dir: string, path: string): boolean {
   const rel = relative(dir, path);
   return rel !== '' && !rel.startsWith('..') && !/^[a-zA-Z]:/.test(rel);
 }
 
-// Its plans, task lists and notes live in its own home, never among the user's files.
+// Its plans, task lists and notes live in its own home, never among the user's files. It asks before it
+// reads outside the first folder of the window; the others are the user's workspace too.
 function allowed(call: acp.ToolCallUpdate, mode: PermissionMode, home: string): boolean {
   if (mode === 'yolo' || (mode === 'auto_edit' && FILE_KINDS.includes(call.kind ?? ''))) return true;
+  const open = call.kind === 'read' ? (vscode.workspace.workspaceFolders ?? []).map(({ uri }) => uri.fsPath) : [];
   const where = paths(call);
-  return where.length > 0 && where.every((path) => inside(home, path));
+  return where.length > 0 && where.every((path) => [home, ...open].some((folder) => inside(folder, path)));
 }
 
-// The server's own options (Allow Always, Allow, Deny), in a modal like VS Code's other approvals.
-async function ask(request: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse> {
-  const call = request.toolCall;
-  const message = `Antigravity wants to run: ${oneLine(call.title ?? 'a tool')}`;
-  const choice = await vscode.window.showWarningMessage(message, { modal: true, detail: detail(call) }, ...request.options.map((option) => option.name));
-  const option = request.options.find((candidate) => candidate.name === choice);
+// The server's own options (Allow, Deny), in a modal like VS Code's other approvals.
+async function ask(request: acp.RequestPermissionRequest, workspace: string): Promise<acp.RequestPermissionResponse> {
+  const { toolCall, options } = request;
+  const message = `Antigravity wants to ${wish(toolCall, workspace)}`;
+  // Without an answer (the dialog was closed, or VS Code couldn't show it) it's a no.
+  const choice = await vscode.window.showWarningMessage(message, { modal: true, detail: detail(toolCall) }, ...options.map((option) => option.name)).then(undefined, () => undefined);
+  const option = options.find((candidate) => candidate.name === choice);
   return option ? { outcome: { outcome: 'selected', optionId: option.optionId } } : choose(request, 'reject_once');
+}
+
+function wish(call: acp.ToolCallUpdate, workspace: string): string {
+  const where = files(call, workspace);
+  const verb = VERBS[call.kind ?? ''];
+  if (verb && where.length > 0) return `${verb.asked} ${where.join(', ')}`;
+  return `run: ${call.kind === 'other' ? call.name : titleOf(call)}`;
 }
 
 function detail(call: acp.ToolCallUpdate): string {
@@ -101,7 +129,16 @@ function detail(call: acp.ToolCallUpdate): string {
   return text.length > DETAIL_CHARS ? `${text.slice(0, DETAIL_CHARS)}…` : text;
 }
 
-function oneLine(text: string): string {
-  const line = text.replace(/\s+/g, ' ').trim();
+function questions(input: unknown): string {
+  const asked = (input as { questions?: { question?: string; options?: string[] }[] } | undefined)?.questions ?? [];
+  return asked.map(({ question, options = [] }) => [`**${question}**`, '', ...options.map((option) => `- ${option}`)].join('\n')).join('\n\n');
+}
+
+function files(call: acp.ToolCallUpdate, workspace: string): string[] {
+  return paths(call).map((path) => (inside(workspace, path) ? relative(workspace, path) : path));
+}
+
+function titleOf(call: acp.ToolCallUpdate): string {
+  const line = (call.title ?? call.name ?? 'a tool').replace(/\s+/g, ' ').trim();
   return line.length > 200 ? `${line.slice(0, 200)}…` : line;
 }

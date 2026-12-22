@@ -4,7 +4,7 @@ Use your Google Antigravity plan's models in GitHub Copilot Chat, and in [Lodest
 
 > Also from the same developer: [Lodestar](https://marketplace.visualstudio.com/items?itemName=DenizhanDaklr.lodestar) walks you through how code works, explains anything you hover, and reviews your changes on any model in VS Code, including this extension's. 3 free runs included, then $5 one-time.
 
-1. Pick an Antigravity model in the Copilot Chat model picker. The first time, the extension downloads the server (about 125 MB) and asks you to sign in with Google.
+1. Pick an Antigravity model in the Copilot Chat model picker. The first time, the extension downloads the server (about 120 MB; on Windows, where Google doesn't compress it, about 330 MB) and asks you to sign in with Google.
 2. Next to the model, pick the thinking effort and the permissions.
 
 Models, effort levels and context windows all come from the server. Copilot keeps its own agent, tools, approvals and diffs; Gemini is the model behind them.
@@ -17,33 +17,35 @@ Editors without Copilot (Antigravity IDE, VSCodium and others) still get the mod
 
 These decide what happens with Antigravity's own built-in tools; Copilot's tools always go through Copilot.
 
-- **Copilot Tools** (default): Antigravity's edit, command, question and subagent tools are turned off, so changes show up as Copilot edits.
+- **Copilot Tools** (default): of its own tools, Antigravity keeps only web search and reading files, so changes show up as Copilot edits.
 - **Ask**: it asks before each of its own edits and commands.
 - **Auto Edit**: its file edits run without asking; commands still ask.
 - **YOLO**: everything runs without asking, anywhere on your machine.
 
-## Faster and lighter than the server on its own
+In every mode but YOLO it also asks before it reads a file outside your workspace and the system's temporary folder.
 
-Measured on Windows against the same server version, run the standard way:
+## What it adds to the server
 
-| | Server as shipped | With this extension |
+Measured with server 1.6.2:
+
+| | The server on its own | With this extension |
 |---|---|---|
-| Server start | about 28 s: it unpacks about 8,000 files on every launch | 3 to 5 s: unpacked once per version |
-| New chat | waits 3 to 5 s for a new session | a session is ready ahead of time |
-| Finished chats | each keeps its ~130 MB process until the server exits | the process is stopped |
-| After an editor crash | the server keeps running | the next start stops it |
+| New chat | waits about half a second for a new session | a session is ready ahead of time |
+| Finished chats | each keeps its ~120 MB process | the process is stopped, and the chat resumes from disk |
+| A tool that runs for over 3 minutes | is cut off | can take as long as it needs |
+| A message over 190 KB | loses its end, with your question in it | keeps its start and end; the model can read the rest from a file |
+| More tools than it has room for | the largest go missing without a word | the model can call all of them |
 | VS Code in the background | everything keeps running | stops after 15 min, back on focus |
 
-Tool calls never time out, however long Copilot takes, and chats resume where they left off after a reload. The extension is a single 67 KB file with no runtime dependencies.
+Chats go on where they left off after a reload. The extension is a single small file with no runtime dependencies.
+
+## When Google updates the server
+
+Google releases new servers often, and some change how they work. So the extension only installs one that has passed its tests: every day they run with the newest server in a real VS Code on Windows, Linux and macOS, and once all of them pass, that server is the one everybody gets. If a server doesn't start on your machine, the one before it runs instead.
 
 ## A message to Google
 
-Thank you for publishing an official ACP server: it's what makes integrations like this one possible. A few changes would make it faster and lighter for every ACP client, and let us drop our workarounds:
-
-1. **Start without unpacking.** The PyInstaller one-file build extracts about 8,000 files into a new temp folder on every launch, which takes about 30 seconds on Windows. A one-folder build would start in a few seconds.
-2. **Support `session/close`.** Each session runs its own harness process (about 130 MB), and the server keeps all of them until it exits. Supporting ACP's `session/close` would let clients free them; today this extension has to find and stop them itself.
-3. **Exit when stdin closes.** If a client crashes, the server keeps running in the background.
-4. **List each model's context window** with the model options, not only in usage updates after the first reply.
+Thank you for publishing an official ACP server: it's what makes integrations like this one possible. And thank you for what it has learned since: it starts in under a second, closes finished sessions, exits with its client and reports the context window right away, so most of our workarounds are gone. What would still help every ACP client is to hear about it when a message is cut (at 192,000 bytes) or a tool is left out because the definitions don't fit (at about 60,000 characters).
 
 ## Your account
 
@@ -57,7 +59,10 @@ npm run compile   # type check + esbuild bundle
 npm run lint      # includes a complexity cap of 8
 npx -y knip       # unused files, exports and dependencies
 npm run package   # builds the .vsix
-npm run upstream  # checks Google's newest server signed out; CI runs it daily on every platform
+npm test          # the packaged extension in a real VS Code, on Google's real server; needs no account
+npm run newest    # makes Google's newest server the one the extension installs, for the tests to try
 ```
+
+The tests put a stand-in in the place of the Gemini API, and one in the place of Copilot Chat. On Linux without a display, run `xvfb-run -a npm test`.
 
 Unofficial, not affiliated with Google. Antigravity and Gemini are trademarks of Google LLC.

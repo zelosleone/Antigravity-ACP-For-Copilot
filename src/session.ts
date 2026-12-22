@@ -1,15 +1,19 @@
 import type * as acp from '@agentclientprotocol/sdk';
 import { createHash, randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
-import { modelOption, type Agent, type ModelChoice, type SessionHandler } from './agent.js';
-import { errorResult, SERVER_NAME, toMcpTool, type Bridge, type BridgeEntry, type CallToolResult, type Tool, type ToolHost } from './bridge.js';
-import { firstPrompt, modeNote, nonEmpty, resultsWithPrompt, toToolResult, type Block, type ChatRequest } from './convert.js';
-import { choose, decide, describe, inside, paths, toolFilter, type PermissionMode } from './permissions.js';
+import { AgentError, type Agent, type SessionHandler } from './agent.js';
+import { errorResult, type Bridge, type BridgeEntry, type CallToolResult, type Tool, type ToolHost } from './bridge.js';
+import { asidePrompt, firstPrompt, modeNote, nonEmpty, resultsWithPrompt, textBlocks, toToolResult, type Block, type ChatRequest } from './convert.js';
+import { fit, MESSAGE_BYTES, RESULT_BYTES } from './fit.js';
+import { saveText, type Toolset } from './home.js';
+import { optionOf, type Choice, type Model, type SessionOptions } from './models.js';
+import { choose, decide, describe, permits, refusal, type PermissionMode, type Places } from './permissions.js';
+import { Catalog, copilotCall, findTool, keyOf, PREFIX } from './tools.js';
 
 // Quiet time is measured per chat: a chat stays active while any of its sessions (its subagents and
 // side requests included) is talking to Antigravity or Copilot.
-// Each live session runs its own harness (~130 MB), so only the latest finished chat keeps one for a
-// follow-up, for 10 minutes; others resume from the server's disk in a few seconds when they come back.
+// Each live session has a process of its own (~120 MB), so only the latest finished chat keeps one for a
+// follow-up, for 10 minutes; others resume from the server's disk in half a second when they come back.
 const MAX_IDLE_SESSIONS = 1;
 const IDLE_MS = 10 * 60 * 1000;
 // Nothing mid-turn is ever timed out: a reply can think for as long as it needs, and a tool call or
@@ -17,8 +21,8 @@ const IDLE_MS = 10 * 60 * 1000;
 // likely left over from a stopped turn, so only those are capped, keeping the two most recent.
 const PARKED_MS = 30 * 60 * 1000;
 const MAX_PARKED_SESSIONS = 2;
-// Antigravity waits on a tool's permission until Copilot has run it, so nothing more can arrive after
-// a call; this only lets events already on their way land in the same response.
+// Antigravity runs its calls one after another and waits on a tool's permission until Copilot has run it,
+// so nothing more can arrive after a call; this only lets events already on their way land in the same response.
 const SETTLE_MS = 50;
 // Copilot ends an autopilot turn with its task_complete tool. Gemini tends to call it without having
 // written any answer, so the user sees nothing but the summary. Each autopilot turn ends with a
@@ -27,13 +31,14 @@ const SETTLE_MS = 50;
 const TASK_COMPLETE = 'task_complete';
 const REMINDER: Block = {
   type: 'text',
-  text: '<reminder>Write your reply to the user as message text before calling vscode_task_complete; the user sees only that text.</reminder>',
+  text: `<reminder>Write your reply to the user as message text before calling ${PREFIX}${TASK_COMPLETE}; the user sees only that text.</reminder>`,
 };
 const UNANSWERED =
   'Not done yet: the user has not seen any reply from you in this turn. Write your answer to the user as message text, then call task_complete again.';
 // A closed session stays on the server's disk (a week), so its chat can resume it instead of replaying.
 const SAVED_KEY = 'antigravityAcp.savedSessions';
 const SAVED_MS = 7 * 24 * 60 * 60 * 1000;
+const CANCELLED: acp.RequestPermissionResponse = { outcome: { outcome: 'cancelled' } };
 
 type Progress = vscode.Progress<vscode.LanguageModelResponsePart>;
 type State = 'busy' | 'awaiting' | 'idle' | 'closed';
@@ -45,12 +50,13 @@ type Event =
   | { type: 'error'; error: Error };
 
 export interface SessionSettings {
-  model: string;
+  choice: Choice;
   tools: readonly vscode.LanguageModelChatTool[];
   mode: PermissionMode;
 }
 
 export interface SessionContext {
+  /** The server with the built-in tools the current permission mode calls for. */
   agent: Agent;
   bridge: Bridge;
   /** Antigravity works in this folder, so it should match Copilot's workspace. */
@@ -75,8 +81,11 @@ interface Saved {
   lastText: string;
   cwd: string;
   mode: PermissionMode;
+  toolset: Toolset;
   at: number;
 }
+
+type CopilotCall = NonNullable<ReturnType<typeof copilotCall>>;
 
 /**
  * One ACP session per Copilot conversation, inside the shared server. Antigravity asks permission
@@ -92,21 +101,19 @@ export class Session implements SessionHandler, ToolHost {
   lastActive = Date.now();
   private id = '';
   private settings: SessionSettings;
-  private model = '';
-  private models: string[] = [];
+  /** The server's settings for this session: its models, their efforts and the ones it is on. */
+  private options: SessionOptions;
   private readonly key?: string;
+  private readonly catalog = new Catalog();
   private readonly inbox = new Inbox<Event>();
   private readonly pending = new Map<string, Pending>();
   private readonly ready: { name: string; key: string; result: CallToolResult }[] = [];
   private readonly shown = new Set<string>();
   private used = 0;
   private entry?: BridgeEntry;
-  /** The built-in tool filter the server applied when it opened this session. */
-  private filter = '';
   private oneShot = false;
-  /** Whether this turn has shown the user any text yet, and whether a bare task_complete was sent back. */
-  private answered = false;
-  private reminded = false;
+  /** Whether this turn has brought nothing yet, has shown the user any text, and has had a bare task_complete sent back. */
+  private turn = { empty: true, answered: false, reminded: false };
 
   constructor(
     private readonly context: SessionContext,
@@ -123,38 +130,64 @@ export class Session implements SessionHandler, ToolHost {
     return this.context.conversation;
   }
 
-  /** Whether this session already holds everything in the request except its new tail. */
-  continues(request: ChatRequest, conversation: string | undefined): boolean {
+  /**
+   * Whether this session already holds everything in the request except its new tail. A permission mode
+   * with other built-in tools needs a session on the other server, from the next turn on.
+   */
+  continues(request: ChatRequest, { agent, conversation }: SessionContext): boolean {
     if (request.fork || !this.sameChat(request, conversation)) return false;
-    return request.results ? this.awaits(request) : this.idleAfter(request);
+    return request.results ? this.awaits(request) : this.idleAfter(request) && agent === this.context.agent;
+  }
+
+  /** Whether this session has the chat a side request belongs to, whatever it is doing at the moment. */
+  covers({ system, assistantCount }: ChatRequest, { agent, conversation }: SessionContext): boolean {
+    const sameChat = conversation !== undefined && conversation === this.conversation && system === this.context.system;
+    return this.id !== '' && agent === this.context.agent && sameChat && this.responses >= assistantCount;
+  }
+
+  /** Whether the request brings the results this session waits on. */
+  awaits(request: ChatRequest): boolean {
+    const answered = this.lastCalls.every((id) => request.results?.has(id));
+    return this.state === 'awaiting' && answered && sameIds(this.lastCalls, request.lastCalls);
   }
 
   /** Resumes the session this chat finished its last reply in, if the server kept it; else opens one that replays the history. */
   async begin(request: ChatRequest): Promise<void> {
-    const saved = request.fork ? undefined : this.savedFor(request);
-    if (!request.fork) this.saved.put(this.key, undefined);
-    const prompt = (saved && (await this.reopen(saved, request))) || (await this.open(request));
-    await this.adjust(false);
+    const saved = this.savedFor(request);
+    this.saved.put(this.key, undefined);
+    const resumed = saved !== undefined && (await this.join(saved.id, await this.context.bridge.add()));
+    if (!resumed) await this.open(request);
+    await this.adjust();
     // A replayed or resumed history already holds this many replies, so the next request counts on from here.
     this.responses = request.assistantCount;
-    // Nothing ever follows up on a side request, or on a request with no chat and no tools (other
-    // extensions' one-off calls), so its session and harness go as soon as it has answered.
-    this.oneShot = request.fork || (!this.context.conversation && this.settings.tools.length === 0);
-    this.send(prompt);
+    // Nothing ever follows up on a request with no chat and no tools (other extensions' one-off calls), so
+    // its session goes as soon as it has answered.
+    this.oneShot = !this.context.conversation && this.settings.tools.length === 0;
+    if (resumed) this.send([...this.notes(saved.mode), ...nonEmpty(request.prompt)]);
+    else this.send(firstPrompt(request, this.settings.mode, this.catalog.news(this.settings.tools)));
   }
 
+  /** Answers a side request, which nothing follows up on either: in a copy of the session that has the chat, else like a new chat. */
+  async beginAside(request: ChatRequest, origin: Session | undefined): Promise<void> {
+    this.oneShot = true;
+    const copied = origin !== undefined && (await this.join(origin.id, await this.context.bridge.add(), true));
+    if (!copied) await this.open(request);
+    await this.adjust();
+    this.send(copied ? asidePrompt(request) : firstPrompt(request, this.settings.mode, ''));
+  }
+
+  /** Continues a turn with its tool results, or takes a new one. */
   async resume(request: ChatRequest, settings: SessionSettings): Promise<void> {
     this.state = 'busy';
     this.lastActive = Date.now();
     this.saved.put(this.key, undefined);
-    this.context.log.info(`${settings.model}: continuing with ${request.results ? 'tool results' : 'a new turn'}`);
-    const previous = this.settings;
-    const prompt = [...(settings.mode === previous.mode ? [] : [modeNote(settings.mode)]), ...request.prompt];
-    this.settings = { ...settings, model: previous.model };
-    if (request.results) return this.deliver(resultsWithPrompt(request.results, prompt));
-    this.settings = settings;
-    await this.adjust(toolNames(previous.tools) !== toolNames(settings.tools));
-    this.send(nonEmpty(prompt));
+    this.context.log.info(`${settings.choice.model}: continuing with ${request.results ? 'tool results' : 'a new turn'}`);
+    const { mode, choice } = this.settings;
+    // The model stays the same until the turn ends.
+    this.settings = request.results ? { ...settings, choice } : settings;
+    if (request.results) return this.deliver(resultsWithPrompt(request.results, [...this.notes(mode), ...request.prompt]));
+    await this.adjust();
+    this.send([...this.notes(mode), ...nonEmpty(request.prompt)]);
   }
 
   /** Streams one Copilot response: until Antigravity waits on one of Copilot's tools or its turn ends. */
@@ -164,13 +197,14 @@ export class Session implements SessionHandler, ToolHost {
     if (token.isCancellationRequested) this.close();
     try {
       while (!reply.done) reply.handle(await this.inbox.next(reply.calls.length > 0 ? SETTLE_MS : undefined));
+      if (this.isClosed()) throw new AgentError('The Antigravity session ended before finishing the reply.');
+      if (this.turn.empty) throw new AgentError("Antigravity ended the turn without any reply. Its own log may say why: it's in the antigravity-cli/log folder of the extension's storage.");
     } catch (error) {
       this.close();
       throw error;
     } finally {
       cancel.dispose();
     }
-    if (this.state === 'closed') throw new Error('The Antigravity session ended before finishing the reply.');
     this.settle(reply, progress);
   }
 
@@ -181,26 +215,28 @@ export class Session implements SessionHandler, ToolHost {
     this.pending.clear();
     this.inbox.end();
     this.entry?.remove();
-    if (this.id) void this.context.agent.closeSession(this.id, this.entry?.harness());
+    if (this.id) void this.context.agent.closeSession(this.id);
   }
 
   // ACP side: what Antigravity says and asks.
 
   update(update: acp.SessionUpdate): void {
     this.lastActive = Date.now();
-    if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') this.reply(update.content.text);
-    else if (update.sessionUpdate === 'agent_thought_chunk' && update.content.type === 'text') this.push({ type: 'thought', text: update.content.text });
+    if (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') this.say(update.sessionUpdate === 'agent_message_chunk' ? 'text' : 'thought', update.content);
     else if (update.sessionUpdate === 'usage_update') this.measure(update.used, update.size);
-    else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') this.showTool(update);
+    else if (update.sessionUpdate === 'config_option_update') this.options = update.configOptions;
+    else if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') this.follow(update);
   }
 
-  permission(request: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse> {
+  async permission(request: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse> {
     this.lastActive = Date.now();
-    const tool = copilotTool(request.toolCall);
-    if (tool && this.unanswered(tool)) return Promise.resolve(this.remind(request, tool));
-    if (tool) return this.handOver(request, tool);
-    this.context.log.info(`Antigravity's own tool (${this.settings.mode}): ${request.toolCall.title ?? 'unknown'}`);
-    return Promise.resolve(decide(request, this.settings.mode, this.context.agent.home));
+    const call = copilotCall(request.toolCall, this.settings.tools);
+    if (!call) return this.own(request);
+    if (!call.tool) return this.answer(request, call, `Copilot has no tool named ${call.name}.`);
+    if (call.tool.name !== TASK_COMPLETE || this.turn.answered || this.turn.reminded) return this.handOver(request, call, call.tool.name);
+    this.turn.reminded = true;
+    this.context.log.info('task_complete came before any answer; asking for the answer first');
+    return this.answer(request, call, UNANSWERED);
   }
 
   exited(error: Error): void {
@@ -210,177 +246,189 @@ export class Session implements SessionHandler, ToolHost {
 
   // MCP side: Copilot's tools as Antigravity sees them.
 
+  // Read whenever the server opens or resumes the session.
   tools(): Tool[] {
-    return this.settings.tools.map(toMcpTool);
+    return this.catalog.list(this.settings.tools, this.context.agent.skills);
   }
 
   // Normally the result is already here, delivered before the permission was granted.
   call(name: string, args: Record<string, unknown>): Promise<CallToolResult> {
-    const index = this.ready.findIndex((entry) => entry.name === name && entry.key === keyOf(args));
-    if (index >= 0) return Promise.resolve(this.ready.splice(index, 1)[0].result);
+    const result = this.takeReady(name, keyOf(args));
+    if (result) return Promise.resolve(result);
+    const tool = findTool(name, this.settings.tools);
+    if (!tool) return Promise.resolve(errorResult(`Copilot has no tool named ${name}.`));
     // A call that skipped the permission round goes to Copilot from here instead.
     const id = randomUUID();
-    this.push({ type: 'call', id, name, input: args });
+    this.push({ type: 'call', id, name: tool.name, input: args });
     return new Promise((resolve) => this.pending.set(id, { deliver: resolve, cancel: () => resolve(errorResult('The session ended before this tool ran.')) }));
   }
 
   // The session prepared in the background if there is one, even one still being made, else a new one.
-  private async open(request: ChatRequest): Promise<Block[]> {
+  private async open(request: ChatRequest): Promise<void> {
+    const { agent, cwd, log } = this.context;
     const kind = request.fork ? 'one-off session for background compaction' : 'session';
-    const spare = await this.spares.take(this.context.cwd)?.catch(() => undefined);
-    this.context.log.info(`${this.settings.model}: new ${kind}${spare ? ' (prepared)' : ''}, replaying ${request.history.length} earlier messages`);
-    if (spare) {
-      this.attach(spare.entry);
-      this.context.agent.adopt(spare.id, this);
-      this.use(spare.id, spare.choices, spare.model, spare.filter);
-    } else {
-      this.attach(await this.context.bridge.add());
-      const created = await this.context.agent.newSession(this.context.cwd, [this.entry!.server], this, toolFilter(this.settings.mode));
-      this.use(created.sessionId, ...pick(created.configOptions));
-    }
-    return firstPrompt(request, this.settings.mode);
+    const spare = await this.spares.take(agent, cwd)?.catch(() => undefined);
+    const prepared = spare !== undefined && (await this.join(spare.id, spare.entry));
+    log.info(`${this.settings.choice.model}: new ${kind}${prepared ? ' (prepared)' : ''}, replaying ${request.history.length} earlier messages`);
+    if (prepared) return;
+    const entry = this.attach(await this.context.bridge.add());
+    const created = await agent.newSession(cwd, [entry.server], this);
+    this.id = created.sessionId;
+    this.options = created.configOptions;
   }
 
-  // Undefined when the server no longer has the session; a new one replays the history instead.
-  private async reopen(saved: Saved, request: ChatRequest): Promise<Block[] | undefined> {
-    const entry = await this.context.bridge.add();
+  // Takes over a session the server has open or on its disk, or a copy of it; false when it doesn't have it anymore.
+  private async join(id: string, entry: BridgeEntry, copy = false): Promise<boolean> {
+    const { agent, cwd, log } = this.context;
+    const servers = [this.attach(entry).server];
     try {
-      const resumed = await this.context.agent.resumeSession(saved.id, this.context.cwd, [entry.server], this, toolFilter(this.settings.mode));
-      this.attach(entry);
-      this.use(saved.id, ...pick(resumed.configOptions));
+      const joined = copy ? await agent.forkSession(id, cwd, servers, this) : { sessionId: id, ...(await agent.resumeSession(id, cwd, servers, this)) };
+      this.id = joined.sessionId;
+      this.options = joined.configOptions;
     } catch (error) {
       entry.remove();
-      this.context.log.warn(`Saved session ${saved.id} could not be resumed: ${String(error)}`);
-      return undefined;
+      log.warn(`Session ${id} could not be ${copy ? 'copied' : 'resumed'}: ${String(error)}`);
+      return false;
     }
-    this.context.log.info(`${this.settings.model}: resumed the saved session after ${request.history.length} messages`);
-    return nonEmpty([...(saved.mode === this.settings.mode ? [] : [modeNote(this.settings.mode)]), ...request.prompt]);
+    log.info(`${copy ? 'Copied' : 'Resumed'} session ${id}`);
+    return true;
   }
 
-  private attach(entry: BridgeEntry): void {
+  private attach(entry: BridgeEntry): BridgeEntry {
     this.entry = entry;
     entry.attach(this);
+    return entry;
   }
 
-  // Sessions are opened with the current mode's tool filter; a prepared one may have another.
-  private use(id: string, choices: ModelChoice[], current: string, filter = filterOf(this.settings.mode)): void {
-    this.id = id;
-    this.model = current;
-    this.models = choices.map((choice) => choice.id);
-    this.filter = filter;
+  // Before a turn. The server only reads Copilot's tools when it opens or resumes a session, so a changed
+  // list (tools turned on or off) has it resume the open one. In the middle of a turn that would end the turn.
+  private async adjust(): Promise<void> {
+    const { agent, cwd } = this.context;
+    if (this.entry && this.catalog.outdated(this.settings.tools, agent.skills)) {
+      this.options = (await agent.resumeSession(this.id, cwd, [this.entry.server], this)).configOptions;
+    }
+    this.options = await agent.select(this.id, this.options, this.settings.choice);
+  }
+
+  // What the model has to know before the user's words: a changed permission mode, as far as this
+  // session's built-in tools go along with it, and tools it can't see otherwise.
+  private notes(previous: PermissionMode): Block[] {
+    const { mode, tools } = this.settings;
+    const switched = mode !== previous && this.context.agent.toolset === 'antigravity';
+    return [...(switched ? [modeNote(mode)] : []), ...textBlocks(this.catalog.news(tools))];
   }
 
   private measure(used: number, size: number): void {
     this.used = used;
-    if (size > 0) this.context.onWindow(this.model, size);
+    const model = optionOf(this.options, 'model')?.current;
+    if (model && size > 0) this.context.onWindow(model, size);
   }
 
   private savedFor(request: ChatRequest): Saved | undefined {
     const saved = this.key ? this.saved.get(this.key) : undefined;
-    if (!saved || request.results || saved.cwd !== this.context.cwd) return undefined;
+    if (!saved || request.results || saved.cwd !== this.context.cwd || saved.toolset !== this.context.agent.toolset) return undefined;
     return saved.responses === request.assistantCount && saved.lastText.trim() === request.lastText.trim() ? saved : undefined;
   }
 
-  // Antigravity's own tools show in the chat once they run; Copilot's show as Copilot tool calls instead.
-  private showTool(call: acp.ToolCallUpdate): void {
-    if (call.status !== 'in_progress' || copilotTool(call) || this.shown.has(call.toolCallId)) return;
+  // Antigravity's own tools, as the permission mode has it.
+  private async own(request: acp.RequestPermissionRequest): Promise<acp.RequestPermissionResponse> {
+    const { mode } = this.settings;
+    const { toolCall } = request;
+    const response = await decide(request, mode, this.places);
+    const allowed = permits(request, response);
+    this.context.log.info(`Antigravity's own tool (${mode}), ${allowed ? 'allowed' : 'refused'}: ${toolCall.title ?? toolCall.name}`);
+    if (!allowed) this.line(refusal(toolCall, this.places));
+    // A command can take long, so it shows from its start.
+    else if (toolCall.kind === 'execute') this.show(toolCall);
+    return response;
+  }
+
+  // Antigravity's own tools show in the chat once they have run; Copilot's show as Copilot tool calls instead.
+  private follow(call: acp.ToolCallUpdate): void {
+    if (call.status === 'completed' || call.name === 'ask_question') this.show(call);
+  }
+
+  private show(call: acp.ToolCallUpdate): void {
+    if (this.shown.has(call.toolCallId) || copilotCall(call, [])) return;
     this.shown.add(call.toolCallId);
-    // Its plans, task lists and notes in its own home are internal.
-    if (paths(call).some((path) => inside(this.context.agent.home, path))) return;
-    this.push({ type: 'text', text: `\n\n> ${describe(call, this.context.cwd)}\n\n` });
+    const text = describe(call, this.places);
+    if (text) this.line(text);
   }
 
-  private reply(text: string): void {
-    if (text.trim()) this.answered = true;
-    this.push({ type: 'text', text });
+  private line(text: string): void {
+    this.push({ type: 'text', text: `\n\n${text}\n\n` });
   }
 
-  private unanswered(tool: { name: string }): boolean {
-    return tool.name === TASK_COMPLETE && !this.answered && !this.reminded;
+  private get places(): Places {
+    return { workspace: this.context.cwd, home: this.context.agent.home };
   }
 
-  // Allowed, but answered here: the call's result is the reminder, so Copilot never runs it.
-  private remind(request: acp.RequestPermissionRequest, tool: { name: string; input: Record<string, unknown> }): acp.RequestPermissionResponse {
-    this.reminded = true;
-    this.context.log.info('task_complete came before any answer; asking for the answer first');
-    this.ready.push({ name: tool.name, key: keyOf(tool.input), result: errorResult(UNANSWERED) });
+  private say(type: 'text' | 'thought', content: acp.ContentBlock): void {
+    if (content.type !== 'text') return;
+    if (type === 'text' && content.text.trim()) this.turn.answered = true;
+    this.push({ type, text: content.text });
+  }
+
+  // Allowed, but answered here: Copilot never sees the call.
+  private answer(request: acp.RequestPermissionRequest, { name, input }: CopilotCall, text: string): acp.RequestPermissionResponse {
+    this.ready.push({ name, key: keyOf(input), result: errorResult(text) });
     return choose(request, 'allow_once');
   }
 
-  private handOver(request: acp.RequestPermissionRequest, tool: { name: string; input: Record<string, unknown> }): Promise<acp.RequestPermissionResponse> {
+  private handOver(request: acp.RequestPermissionRequest, { name, input }: CopilotCall, tool: string): Promise<acp.RequestPermissionResponse> {
     const id = request.toolCall.toolCallId;
-    this.push({ type: 'call', id, name: tool.name, input: tool.input });
+    this.push({ type: 'call', id, name: tool, input });
     return new Promise((resolve) => {
       const deliver = (result: CallToolResult) => {
-        this.ready.push({ name: tool.name, key: keyOf(tool.input), result });
+        this.ready.push({ name, key: keyOf(input), result });
         resolve(choose(request, 'allow_once'));
       };
-      this.pending.set(id, { deliver, cancel: () => resolve({ outcome: { outcome: 'cancelled' } }) });
+      this.pending.set(id, { deliver, cancel: () => resolve(CANCELLED) });
     });
+  }
+
+  // The result of exactly this call, else of the only other call to this tool: the server may tidy up the arguments.
+  private takeReady(name: string, key: string): CallToolResult | undefined {
+    const match = this.ready.find((entry) => entry.name === name && entry.key === key) ?? this.ready.find((entry) => entry.name === name);
+    if (match) this.ready.splice(this.ready.indexOf(match), 1);
+    return match?.result;
   }
 
   private deliver(results: Map<string, Block[]>): void {
     for (const [id, blocks] of results) {
-      this.pending.get(id)?.deliver(toToolResult(blocks));
+      this.pending.get(id)?.deliver(toToolResult(this.fitted(blocks, RESULT_BYTES)));
       this.pending.delete(id);
     }
   }
 
-  // Before a turn. The server applies a tool filter when it opens a session, so a mode with another
-  // filter reopens it, which restarts the harness as switching models does.
-  private async adjust(toolsChanged: boolean): Promise<void> {
-    if (filterOf(this.settings.mode) !== this.filter) return this.reload();
-    await this.switchModel(this.settings.model, toolsChanged);
-  }
-
-  // Resuming a session the server has open replaces its harness.
-  private async reload(): Promise<void> {
-    this.context.log.info(`Reopening the session with the tool filter for ${this.settings.mode}`);
-    const resumed = await this.context.agent.resumeSession(this.id, this.context.cwd, [this.entry!.server], this, toolFilter(this.settings.mode));
-    this.entry?.replaced();
-    this.use(this.id, ...pick(resumed.configOptions));
-    await this.useModel(this.settings.model);
-  }
-
-  // Switching models restarts the harness, so it only happens between turns. The harness reads
-  // Copilot's tool list when it starts, so a changed list (tools turned on or off) restarts it too,
-  // by way of another model when the model itself stays the same.
-  private async switchModel(model: string, toolsChanged: boolean): Promise<void> {
-    if (toolsChanged && model === this.model) await this.useModel(this.models.find((id) => id !== model) ?? model);
-    await this.useModel(model);
-  }
-
-  private async useModel(model: string): Promise<void> {
-    if (model === this.model) return;
-    await this.context.agent.setModel(this.id, model);
-    this.entry?.replaced();
-    this.model = model;
-  }
-
   // A new turn: the user has seen nothing of it yet.
   private send(prompt: Block[]): void {
-    this.answered = false;
-    this.reminded = false;
+    this.turn = { empty: true, answered: false, reminded: false };
     const autopilot = this.settings.tools.some((tool) => tool.name === TASK_COMPLETE);
-    this.context.agent.prompt(this.id, autopilot ? [...prompt, REMINDER] : prompt).then(
+    this.context.agent.prompt(this.id, this.fitted(autopilot ? [...prompt, REMINDER] : prompt, MESSAGE_BYTES)).then(
       (response) => this.push({ type: 'end', stopReason: response.stopReason }),
       (error: unknown) => this.push({ type: 'error', error: error instanceof Error ? error : new Error(String(error)) }),
     );
   }
 
+  private fitted(blocks: Block[], room: number): Block[] {
+    return fit(blocks, room, (text) => saveText(this.context.agent.home, text));
+  }
+
   private push(event: Event): void {
     this.lastActive = Date.now();
+    if (event.type !== 'end') this.turn.empty = false;
     this.inbox.push(event);
+  }
+
+  // Asked across an await, where the state may have changed.
+  private isClosed(): boolean {
+    return this.state === 'closed';
   }
 
   private sameChat(request: ChatRequest, conversation: string | undefined): boolean {
     const sameConversation = !conversation || !this.conversation || conversation === this.conversation;
     return sameConversation && this.context.system === request.system && this.responses === request.assistantCount;
-  }
-
-  private awaits(request: ChatRequest): boolean {
-    const answered = this.lastCalls.every((id) => request.results?.has(id));
-    return this.state === 'awaiting' && answered && sameIds(this.lastCalls, request.lastCalls);
   }
 
   private idleAfter(request: ChatRequest): boolean {
@@ -395,10 +443,11 @@ export class Session implements SessionHandler, ToolHost {
     this.lastActive = Date.now();
     this.state = reply.calls.length > 0 ? 'awaiting' : 'idle';
     // Copilot reads this data part to drive its context window indicator.
-    const used = this.used;
-    if (used > 0) reportUsage(progress, used);
-    if (this.oneShot && this.state === 'idle') return this.close();
-    if (this.state === 'idle') this.saved.put(this.key, { id: this.id, responses: this.responses, lastText: this.lastText, cwd: this.context.cwd, mode: this.settings.mode, at: Date.now() });
+    if (this.used > 0) reportUsage(progress, this.used);
+    if (this.state !== 'idle') return;
+    if (this.oneShot) return this.close();
+    const { cwd, agent } = this.context;
+    this.saved.put(this.key, { id: this.id, responses: this.responses, lastText: this.lastText, cwd, mode: this.settings.mode, toolset: agent.toolset, at: Date.now() });
   }
 }
 
@@ -452,50 +501,47 @@ class SavedSessions {
 /** A session made ahead of time, waiting for the next new chat or subagent to take it over. */
 interface Spare {
   id: string;
-  model: string;
-  choices: ModelChoice[];
   entry: BridgeEntry;
-  filter: string;
 }
 
-interface Next {
+/** Where the next chat will most likely work, and on which server. */
+export interface SpareSetup {
+  agent: Agent;
+  bridge: Bridge;
   cwd: string;
+}
+
+interface Next extends SpareSetup {
   ready: Promise<Spare>;
 }
 
-/** Where the next chat will most likely work, and with what. */
-export interface SpareSetup {
-  bridge: Bridge;
-  cwd: string;
-  model?: string;
-  mode: PermissionMode;
-}
-
 /**
- * Keeps one session ready, so a new chat skips creating one (seconds) and usually switching its model.
- * Making it reads the account's current models from the server too. A spare is never thrown away for
- * another mode: its harness could only be stopped once it has connected, so the chat reopens it instead.
+ * Keeps one session ready, so a new chat skips creating one (half a second). Making it reads the
+ * account's current models from the server too.
  */
 class Spares {
   private next?: Next;
 
-  constructor(
-    private readonly agent: Agent,
-    private readonly onModels: (choices: ModelChoice[]) => void,
-  ) {}
+  constructor(private readonly onModels: (models: Model[]) => void) {}
 
-  /** The spare for this folder, made unless there is one; `fresh` reads the current models through it. */
+  /** The spare for this folder and server, made unless there is one; `fresh` always makes a new one, for the current models. */
   prepare(setup: SpareSetup, fresh: boolean): Promise<Spare> {
-    if (this.next?.cwd === setup.cwd) return fresh ? this.track(this.next, this.next.ready.then((spare) => this.reread(spare))) : this.next.ready;
+    if (!fresh && this.next && this.fits(setup)) return this.next.ready;
     this.close();
-    const next = { cwd: setup.cwd } as Next;
+    const next = { ...setup } as Next;
     this.next = next;
-    return this.track(next, this.make(setup, () => this.forget(next)));
+    // One that failed, or lost its server, is forgotten, so the next chat makes its own.
+    const forget = () => {
+      if (this.next === next) this.next = undefined;
+    };
+    next.ready = this.make(setup, forget);
+    next.ready.catch(forget);
+    return next.ready;
   }
 
-  /** The spare for this folder, taken over even while it is still being made. */
-  take(cwd: string): Promise<Spare> | undefined {
-    if (this.next?.cwd !== cwd) return undefined;
+  /** The spare for this folder and server, taken over even while it is still being made. */
+  take(agent: Agent, cwd: string): Promise<Spare> | undefined {
+    if (!this.next || !this.fits({ agent, cwd })) return undefined;
     const { ready } = this.next;
     this.next = undefined;
     return ready;
@@ -504,74 +550,57 @@ class Spares {
   close(): void {
     const next = this.next;
     this.next = undefined;
-    void next?.ready.then((spare) => this.discard(spare), () => undefined);
+    void next?.ready.then(
+      (spare) => {
+        spare.entry.remove();
+        return next.agent.closeSession(spare.id);
+      },
+      () => undefined,
+    );
   }
 
-  // A spare that failed is forgotten, so the next chat makes its own.
-  private track(next: Next, ready: Promise<Spare>): Promise<Spare> {
-    next.ready = ready;
-    ready.catch(() => this.forget(next));
-    return ready;
+  private fits({ agent, cwd }: Pick<SpareSetup, 'agent' | 'cwd'>): boolean {
+    return this.next?.agent === agent && this.next.cwd === cwd;
   }
 
-  private forget(next: Next): void {
-    if (this.next === next) this.next = undefined;
-  }
-
-  // Setting the model it already has restarts nothing and answers with the current models.
-  private async reread(spare: Spare): Promise<Spare> {
-    // Without a model picker the server only has its default model; there is nothing to read.
-    if (!spare.model) return spare;
-    spare.choices = await this.agent.setModel(spare.id, spare.model);
-    this.onModels(spare.choices);
-    return spare;
-  }
-
-  private discard(spare: Spare): void {
-    void this.agent.closeSession(spare.id, spare.entry.harness());
-    spare.entry.remove();
-  }
-
-  // Until a chat takes it over it only waits; it is dropped if the server goes away.
-  private async make({ bridge, cwd, model, mode }: SpareSetup, gone: () => void): Promise<Spare> {
+  // Until a chat takes it over it only waits.
+  private async make({ agent, bridge, cwd }: SpareSetup, gone: () => void): Promise<Spare> {
     const entry = await bridge.add();
-    const waiting: SessionHandler = { update: () => undefined, permission: async () => ({ outcome: { outcome: 'cancelled' } }), exited: gone };
-    let id = '';
+    const exited = () => {
+      entry.remove();
+      gone();
+    };
+    const waiting: SessionHandler = { update: () => undefined, permission: async () => CANCELLED, exited };
     try {
-      const created = await this.agent.newSession(cwd, [entry.server], waiting, toolFilter(mode));
-      id = created.sessionId;
-      const [choices, current] = pick(created.configOptions);
-      this.onModels(choices);
-      const wanted = model && choices.some((choice) => choice.id === model) ? model : current;
-      if (wanted !== current) await this.agent.setModel(id, wanted);
-      return { id, model: wanted, choices, entry, filter: filterOf(mode) };
+      const { sessionId: id, configOptions } = await agent.newSession(cwd, [entry.server], waiting);
+      this.onModels(await agent.readModels(id, configOptions));
+      return { id, entry };
     } catch (error) {
-      if (id) void this.agent.closeSession(id);
       entry.remove();
       throw error;
     }
   }
 }
 
-/** Live conversations, most recent first. Each runs its own harness (~130 MB), so keep few. */
+/** Live conversations, most recent first. Each has a process of its own (~120 MB), so keep few. */
 export class Sessions implements vscode.Disposable {
   private sessions: Session[] = [];
   private readonly saved: SavedSessions;
   private readonly spares: Spares;
   private readonly timer = setInterval(() => this.sweep(), 60_000);
 
-  constructor(memento: vscode.Memento, agent: Agent, onModels: (choices: ModelChoice[]) => void) {
+  constructor(memento: vscode.Memento, onModels: (models: Model[]) => void) {
     this.saved = new SavedSessions(memento);
-    this.spares = new Spares(agent, onModels);
+    this.spares = new Spares(onModels);
     this.timer.unref();
   }
 
   /** Continues the live session that holds this conversation, or opens one (resumed, prepared or new). */
   async open(request: ChatRequest, settings: SessionSettings, context: SessionContext): Promise<Session> {
-    const live = this.sessions.find((session) => session.continues(request, context.conversation));
+    const live = this.sessions.find((session) => session.continues(request, context));
     const session = live ?? new Session(context, settings, this.saved, this.spares);
-    // Both mark the session busy before their first await, so the sweep below spares it.
-    const ready = live ? live.resume(request, settings) : session.begin(request);
+    // All of these mark the session busy before their first await, so the sweep below spares it.
+    const ready = live ? live.resume(request, settings) : this.begin(session, request, context);
     this.sessions = [session, ...this.sessions.filter((other) => other !== session)];
     this.sweep();
     try {
@@ -580,14 +609,13 @@ export class Sessions implements vscode.Disposable {
       session.close();
       throw error;
     }
-    const setup = { bridge: context.bridge, cwd: context.cwd, model: settings.model, mode: settings.mode };
-    this.prepare(setup).catch((error: unknown) => context.log.warn(`Preparing a session failed: ${String(error)}`));
+    this.prepare(context).catch((error: unknown) => context.log.warn(`Preparing a session failed: ${String(error)}`));
     return session;
   }
 
-  /** Makes a session ahead of time for the next new chat; `fresh` reads the current models through one already made. */
-  async prepare(setup: SpareSetup, fresh = false): Promise<void> {
-    await this.spares.prepare(setup, fresh);
+  /** Makes a session ahead of time for the next new chat, unless there is one; `fresh` makes a new one anyway, which reads the current models. */
+  async prepare({ agent, bridge, cwd }: SpareSetup, fresh = false): Promise<void> {
+    await this.spares.prepare({ agent, bridge, cwd }, fresh);
   }
 
   /** Whether a chat is mid-turn: replying, or waiting on a Copilot tool that may still be running. */
@@ -606,6 +634,13 @@ export class Sessions implements vscode.Disposable {
   dispose(): void {
     clearInterval(this.timer);
     this.closeAll();
+  }
+
+  private begin(session: Session, request: ChatRequest, context: SessionContext): Promise<void> {
+    if (request.fork) return session.beginAside(request, this.sessions.find((other) => other.covers(request, context)));
+    // Once Copilot has compacted a chat, it goes on in a new session; the one that still waits on the same calls has had its day.
+    for (const other of this.sessions) if (other.awaits(request)) other.close();
+    return session.begin(request);
   }
 
   private sweep(): void {
@@ -651,11 +686,6 @@ class Inbox<T> {
   }
 }
 
-function pick(options: acp.SessionConfigOption[] | null | undefined): [ModelChoice[], string] {
-  const { choices, current } = modelOption(options);
-  return [choices, current ?? ''];
-}
-
 // Copilot's context window indicator reads usage from a data part, where VS Code has them.
 function reportUsage(progress: Progress, used: number): void {
   const Part = (vscode as { LanguageModelDataPart?: { json(value: object, mime: string): vscode.LanguageModelResponsePart } }).LanguageModelDataPart;
@@ -681,52 +711,12 @@ function quietMs(session: Session, chats: Map<string | undefined, number>, now: 
   return now - (chats.get(session.conversation) ?? session.lastActive);
 }
 
-function filterOf(mode: PermissionMode): string {
-  return JSON.stringify(toolFilter(mode));
-}
-
 // Ranks count finished and parked sessions, most recent first. Busy sessions are never closed here.
 function expired(state: State, quietMs: number, idleRank: number, parkedRank: number): boolean {
   if (state === 'idle') return idleRank > MAX_IDLE_SESSIONS || quietMs > IDLE_MS;
   return state === 'awaiting' && quietMs > PARKED_MS && parkedRank > MAX_PARKED_SESSIONS;
 }
 
-/** The Copilot tool behind a tool call on our MCP server, if it is one. */
-function copilotTool(call: acp.ToolCallUpdate): { name: string; input: Record<string, unknown> } | undefined {
-  const name = copilotToolName(call);
-  if (!name) return undefined;
-  const raw = call.rawInput as { arguments?: unknown } | undefined;
-  const input = isRecord(raw?.arguments) ? raw.arguments : raw;
-  return { name, input: isRecord(input) ? input : {} };
-}
-
-// The server tags a call to an MCP tool with the server and tool; its title also reads "vscode_<tool>".
-function copilotToolName(call: acp.ToolCallUpdate): string | undefined {
-  const mcp = (call._meta as { mcp?: { server?: unknown; tool?: unknown } } | undefined)?.mcp;
-  if (mcp) return mcp.server === SERVER_NAME && typeof mcp.tool === 'string' ? mcp.tool : undefined;
-  const prefix = `${SERVER_NAME}_`;
-  return call.title?.startsWith(prefix) ? call.title.slice(prefix.length) : undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-// The same arguments with keys in any order.
-function keyOf(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(keyOf).join(',')}]`;
-  if (!isRecord(value)) return JSON.stringify(value) ?? 'null';
-  const entries = Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${keyOf(value[key])}`);
-  return `{${entries.join(',')}}`;
-}
-
 function sameIds(a: string[], b: string[]): boolean {
   return a.length === b.length && a.every((id) => b.includes(id));
-}
-
-function toolNames(tools: readonly vscode.LanguageModelChatTool[]): string {
-  return tools
-    .map((tool) => tool.name)
-    .sort()
-    .join(',');
 }

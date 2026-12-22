@@ -1,26 +1,52 @@
 name: Upstream
 
-# Every day, the extension's own download, unpacking and start code against Google's newest
-# Antigravity ACP server on each platform, signed out. A failure means a new release changed
-# something the extension relies on; GitHub emails it to the repository owner.
+# Every day, the end-to-end tests with the newest Antigravity ACP server in the ACP registry. Once they
+# pass on every platform, that server goes into src/server.json on main, where every installed copy of
+# the extension looks for it. If they fail, everyone stays on the last server that passed: the new
+# release changed something the extension relies on, and GitHub emails the repository owner.
 on:
   schedule:
     - cron: '23 5 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-${{ github.ref }}
+
 jobs:
-  server:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+  newest:
+    runs-on: ubuntu-latest
+    outputs:
+      server: ${{ steps.newest.outputs.server }}
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - run: npm run upstream
+      - id: newest
+        run: |
+          node newest.mjs
+          { echo 'server<<END'; cat src/server.json; echo END; } >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: newest
+    uses: ./.github/workflows/test.yml
+    with:
+      server: ${{ needs.newest.outputs.server }}
+
+  publish:
+    needs: [newest, test]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          SERVER: ${{ needs.newest.outputs.server }}
+        run: |
+          echo "$SERVER" > src/server.json
+          if git diff --quiet; then exit; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -am "chore: Antigravity ACP server $(jq -r .version src/server.json), which passed the tests"
+          git push

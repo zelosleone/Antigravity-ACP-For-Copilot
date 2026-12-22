@@ -5,11 +5,10 @@
     "target": "ES2022",
     "lib": ["ES2023"],
     "noEmit": true,
-    "rootDir": "src",
-    "outDir": "out",
+    "resolveJsonModule": true,
     "strict": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["src"]
+  "include": ["src", "test"]
 }

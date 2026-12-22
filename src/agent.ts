@@ -1,20 +1,23 @@
 import type * as acp from '@agentclientprotocol/sdk';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { rmSync } from 'node:fs';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
-import { killTree, reapOrphans, stopHarness, trackServer, versionsInUse } from './processes.js';
+import { homeArgs, prepareHome, type Toolset } from './home.js';
+import { currentModel, optionOf, type Choice, type Model, type SessionOptions } from './models.js';
+import { killTree, reapOrphans, trackServer, versionsInUse } from './processes.js';
 import { Connection, METHOD_NOT_FOUND, RpcError } from './rpc.js';
-import { fastStartEnv, installedServers, installServer, keepWorking, markFailed, unpack, type Server } from './runtime.js';
+import { checkedRelease, installedServers, installServer, keepWorking, markFailed, type Server } from './runtime.js';
 
 const PROTOCOL_VERSION = 1;
-// From its unpacked files the server answers in seconds; unpacking itself takes about half a minute.
-const FAST_START_MS = 45_000;
+// The server answers within a second; its first launch can wait on an antivirus scan of the whole executable.
 const START_MS = 120_000;
 const AUTH_REQUIRED = -32000;
-const SIGN_IN_LINK = /Open the following link to authenticate the ACP server: (https:\/\/\S+)/;
+// The server lists each skill to the model with its name, description and path; it only reports the first two.
+const SKILL_PATH_CHARS = 160;
+// It reports them right after opening a session.
+const SKILLS_MS = 2000;
 const CANCELLED: acp.RequestPermissionResponse = { outcome: { outcome: 'cancelled' } };
-const SESSION_DATA_DAYS = 7;
 
 export class AgentError extends Error {
   constructor(
@@ -23,22 +26,6 @@ export class AgentError extends Error {
   ) {
     super(message);
   }
-}
-
-export interface ModelChoice {
-  id: string;
-  name: string;
-}
-
-// A server without a model picker still answers, with its own default model.
-const SERVER_DEFAULT: ModelChoice = { id: '', name: 'Antigravity' };
-
-/** The model picker Antigravity offers in a session, and its current pick; without one, the server's default. */
-export function modelOption(options: acp.SessionConfigOption[] | null | undefined): { configId?: string; choices: ModelChoice[]; current?: string } {
-  const option = options?.find((candidate) => candidate.category === 'model' && candidate.type === 'select');
-  if (option?.type !== 'select' || option.options.length === 0) return { choices: [SERVER_DEFAULT], current: SERVER_DEFAULT.id };
-  const entries = option.options.flatMap((entry) => ('group' in entry ? entry.options : [entry]));
-  return { configId: option.id, choices: entries.map((entry) => ({ id: entry.value, name: entry.name })), current: option.currentValue };
 }
 
 /** What one ACP session hears from the server. */
@@ -52,28 +39,29 @@ interface Running {
   child: ChildProcess;
   connection: Connection;
   server: Server;
-  /** Whether the server can close a session itself (ACP's session/close); 1.3 can't. */
-  closes: boolean;
   authMethods: acp.AuthMethod[];
 }
 
 /**
- * Google's ACP server, shared by every chat in this window; each session runs its own harness in it.
- * Launched from its unpacked files it is ready in seconds, and one warm process serves all chats.
+ * Google's ACP server with one set of its built-in tools, shared by every chat in this window that uses
+ * that set. It runs each session in a process of its own.
  */
 export class Agent implements vscode.Disposable {
+  /** The sizes of the project's and the user's skills in the prompt, where they share room with the tools. */
+  skills: readonly number[] = [];
+  private onSkills?: () => void;
+  private readonly skillsKnown = new Promise<void>((resolve) => (this.onSkills = resolve));
   private running?: Promise<Running>;
   private live?: Running;
   private readonly handlers = new Map<string, SessionHandler>();
-  // The id of the server's model picker, as its sessions name it.
-  private modelConfig = 'model';
 
   constructor(
     private readonly storage: string,
     private readonly version: string,
+    readonly toolset: Toolset,
+    /** The folder the window works in. */
+    private readonly cwd: () => string,
     private readonly log: vscode.LogOutputChannel,
-    /** The model new sessions open with, so they skip a switch (which restarts the harness). */
-    private readonly defaultModel: () => string | undefined,
   ) {}
 
   get serverVersion(): string | undefined {
@@ -90,63 +78,67 @@ export class Agent implements vscode.Disposable {
     return this.running !== undefined;
   }
 
-  /** Starts the server if it isn't running; every call below goes through here. */
-  warm(): Promise<Running> {
-    this.running ??= this.start().catch((error: unknown) => {
-      this.running = undefined;
-      throw error;
-    });
-    return this.running;
+  /** Whether the server is running for nothing: no session open, and no call it still has to answer. */
+  get unused(): boolean {
+    return this.live !== undefined && this.handlers.size === 0 && !this.live.connection.waiting;
   }
 
-  /** `meta` carries the session's built-in tool filter. */
-  async newSession(cwd: string, mcpServers: acp.McpServer[], handler: SessionHandler, meta: object): Promise<acp.NewSessionResponse> {
-    const session = await this.request<acp.NewSessionResponse>('session/new', { cwd, mcpServers, _meta: meta });
-    this.learn(session.configOptions);
+  /** Opens a session. By the time the first one is returned, the skills are known too. */
+  async newSession(cwd: string, mcpServers: acp.McpServer[], handler: SessionHandler): Promise<acp.NewSessionResponse> {
+    const session = await this.request<acp.NewSessionResponse>('session/new', { cwd, mcpServers });
     this.handlers.set(session.sessionId, handler);
+    await within(this.skillsKnown, SKILLS_MS, 'The server listed no commands.').catch((error: unknown) => this.log.warn(String(error)));
     return session;
   }
 
-  /** Hands a prepared session to the chat that takes it over. */
-  adopt(sessionId: string, handler: SessionHandler): void {
-    this.handlers.set(sessionId, handler);
-  }
-
-  /** Reopens a saved session, after it was closed or the server restarted; Antigravity keeps its full history. */
-  async resumeSession(sessionId: string, cwd: string, mcpServers: acp.McpServer[], handler: SessionHandler, meta: object): Promise<acp.ResumeSessionResponse> {
+  /**
+   * Reopens a saved session with its full history, after it was closed or the server restarted. For a
+   * session that is still open this only hands it to `handler` and reads its tool list again, in milliseconds.
+   */
+  async resumeSession(sessionId: string, cwd: string, mcpServers: acp.McpServer[], handler: SessionHandler): Promise<acp.ResumeSessionResponse> {
     this.handlers.set(sessionId, handler);
     try {
-      const resumed = await this.request<acp.ResumeSessionResponse>('session/resume', { sessionId, cwd, mcpServers, _meta: meta });
-      this.learn(resumed.configOptions);
-      return resumed;
+      return await this.request<acp.ResumeSessionResponse>('session/resume', { sessionId, cwd, mcpServers });
     } catch (error) {
       this.handlers.delete(sessionId);
       throw error;
     }
   }
 
+  /** Opens a copy of a session, with everything in it so far, even in the middle of a turn; the session itself goes on. */
+  async forkSession(sessionId: string, cwd: string, mcpServers: acp.McpServer[], handler: SessionHandler): Promise<acp.ForkSessionResponse> {
+    const session = await this.request<acp.ForkSessionResponse>('session/fork', { sessionId, cwd, mcpServers });
+    this.handlers.set(session.sessionId, handler);
+    return session;
+  }
+
   prompt(sessionId: string, prompt: acp.ContentBlock[]): Promise<acp.PromptResponse> {
     return this.request('session/prompt', { sessionId, prompt });
   }
 
-  /** Restarts the session's harness with another model; the same model again only reads the current models. */
-  async setModel(sessionId: string, model: string): Promise<ModelChoice[]> {
-    const response = await this.request<acp.SetSessionConfigOptionResponse>('session/set_config_option', { sessionId, configId: this.modelConfig, value: model });
-    return modelOption(response.configOptions).choices;
+  /** Puts a session on a model and effort, changing only what differs. Returns its options from then on. */
+  async select(sessionId: string, options: SessionOptions, { model, effort }: Choice): Promise<SessionOptions> {
+    const onModel = await this.setOption(sessionId, options, 'model', model);
+    return this.setOption(sessionId, onModel, 'thought_level', effort);
   }
 
-  /**
-   * Stops whatever the session is doing and frees its harness. A server that can't close sessions
-   * keeps every harness it started until it exits, so the session's own one is stopped instead; the
-   * server starts a new one if the session is resumed later.
-   */
-  async closeSession(sessionId: string, harness?: Promise<number | undefined>): Promise<void> {
+  /** Every model with its efforts. The server only lists the efforts of a session's current model, so each gets a turn in this one. */
+  async readModels(sessionId: string, options: SessionOptions): Promise<Model[]> {
+    const models: Model[] = [];
+    for (const { id } of optionOf(options, 'model')?.values ?? [{ id: '' }]) {
+      options = await this.setOption(sessionId, options, 'model', id);
+      models.push(currentModel(options));
+    }
+    return models;
+  }
+
+  /** Stops whatever the session is doing and its process; the server can still resume it from disk. */
+  async closeSession(sessionId: string): Promise<void> {
     this.handlers.delete(sessionId);
-    const live = this.live;
-    if (!live) return;
-    live.connection.notify('session/cancel', { sessionId });
-    if (live.closes) await live.connection.request('session/close', { sessionId }).catch(() => undefined);
-    else await stopHarness(await harness, live.child.pid);
+    if (!this.live) return;
+    this.live.connection.notify('session/cancel', { sessionId });
+    // A server stopped meanwhile took the session with it.
+    await this.live.connection.request('session/close', { sessionId }).catch((error: unknown) => this.live && this.log.warn(`Closing a session failed: ${String(error)}`));
   }
 
   /** The sign-in method to use: the given one while the server offers it, else its Google one, else its first. */
@@ -164,16 +156,39 @@ export class Agent implements vscode.Disposable {
     await this.request('logout', {});
   }
 
-  /** Stops the server; the next call starts a fresh one. */
+  /** Stops the server and ends its sessions; the next call starts a fresh one. */
   restart(): void {
-    const child = this.live?.child;
-    this.live = undefined;
-    this.running = undefined;
-    if (child) this.stop(child);
+    const { running, live } = this;
+    if (live) this.stop(live.child);
+    // One still starting is stopped as soon as it is up.
+    else void running?.then(({ child }) => this.stop(child), () => undefined);
+    this.ended(new AgentError("Antigravity's ACP server was restarted."));
   }
 
   dispose(): void {
     this.restart();
+  }
+
+  private async setOption(sessionId: string, options: SessionOptions, category: 'model' | 'thought_level', value: string): Promise<SessionOptions> {
+    const option = optionOf(options, category);
+    if (!option || !value || option.current === value) return options;
+    const response = await this.request<acp.SetSessionConfigOptionResponse>('session/set_config_option', { sessionId, configId: option.configId, value });
+    return response.configOptions;
+  }
+
+  // Starts the server if it isn't running; every call above goes through here.
+  private warm(): Promise<Running> {
+    if (this.running) return this.running;
+    const running = this.start();
+    this.running = running;
+    // Unless it was stopped meanwhile (see restart).
+    const settle = (live: Running | undefined) => {
+      if (this.running !== running) return;
+      this.live = live;
+      if (!live) this.running = undefined;
+    };
+    running.then(settle, () => settle(undefined));
+    return running;
   }
 
   // A sign-in error is marked as such.
@@ -194,23 +209,19 @@ export class Agent implements vscode.Disposable {
     return join(this.storage, 'servers');
   }
 
-  private learn(options: acp.SessionConfigOption[] | null | undefined): void {
-    this.modelConfig = modelOption(options).configId ?? this.modelConfig;
-  }
-
   private async start(): Promise<Running> {
     await reapOrphans(this.pidDir);
     const servers = installedServers(this.runtimeDir, this.version);
     if (servers.length === 0) servers.push(await this.install());
-    // A newer release, if any, is fetched in the background and tried first from the next start.
-    void installServer(this.runtimeDir).catch((error: unknown) => this.log.warn(`Update check failed: ${String(error)}`));
+    // A newer release that passed the checks, if any, is fetched in the background and tried first from the next start.
+    void this.fetchServer().catch((error: unknown) => this.log.warn(`Update check failed: ${String(error)}`));
     return this.startFirst(servers);
   }
 
   // A release that doesn't start, or speaks another protocol, falls back to the one before it.
   private async startFirst([server, ...older]: Server[]): Promise<Running> {
     try {
-      const running = await this.startServer(server);
+      const running = await this.launch(server);
       keepWorking(this.runtimeDir, server.version, versionsInUse(this.pidDir));
       return running;
     } catch (error) {
@@ -221,29 +232,13 @@ export class Agent implements vscode.Disposable {
     }
   }
 
-  private async startServer(server: Server): Promise<Running> {
-    const unpacked = await this.unpacked(server);
-    try {
-      return await this.launch(server, unpacked);
-    } catch (error) {
-      if (!unpacked) throw error;
-      this.log.warn(`Fast start failed, starting the usual way: ${String(error)}`);
-      return this.launch(server, undefined);
-    }
-  }
-
-  private async unpacked(server: Server): Promise<string | undefined> {
-    const title = "Preparing Antigravity's server for fast starts";
-    const work = () => unpack(server).catch((error: unknown) => void this.log.warn(`Unpacking failed: ${String(error)}`));
-    return vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title }, work);
-  }
-
-  private async launch(server: Server, unpacked: string | undefined): Promise<Running> {
+  private async launch(server: Server): Promise<Running> {
     const started = Date.now();
-    const home = this.home;
-    mkdirSync(home, { recursive: true });
-    pruneSessionData(home);
-    const child = spawn(server.command, server.args, { cwd: home, env: this.env(home, server, unpacked), stdio: 'pipe', windowsHide: true });
+    prepareHome(this.home);
+    // The server would otherwise replace its own executable with releases nobody has checked.
+    const env = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
+    // It takes the folder it starts in for a workspace too, so that is the one its sessions work in.
+    const child = spawn(server.command, [...server.args, ...homeArgs(this.home, this.toolset)], { cwd: this.cwd(), env, stdio: 'pipe', windowsHide: true });
     const connection = new Connection(child, (method, params) => this.receive(method, params));
     const exit = (error: Error) => this.onExit(child, connection, error);
     child.once('error', (error) => exit(new AgentError(`Antigravity's ACP server failed to start: ${error.message}`)));
@@ -251,29 +246,22 @@ export class Agent implements vscode.Disposable {
     child.stderr?.setEncoding('utf8').on('data', (text: string) => this.onStderr(text));
     let initialized: acp.InitializeResponse;
     try {
-      initialized = await this.initialize(connection, server, unpacked ? FAST_START_MS : START_MS);
+      initialized = await this.initialize(connection, server);
     } catch (error) {
       this.stop(child);
       throw error;
     }
-    this.log.info(`Antigravity ACP server ${server.version} is ready (${((Date.now() - started) / 1000).toFixed(1)} s${unpacked ? '' : ', unpacking itself'})`);
-    return this.goLive(child, connection, server, initialized);
-  }
-
-  private goLive(child: ChildProcess, connection: Connection, server: Server, initialized: acp.InitializeResponse): Running {
-    // The server ignores a closed stdin, so a crashed editor would leave it running; the next start stops orphans.
+    this.log.info(`Antigravity ACP server ${server.version} is ready with its ${this.toolset} tools (${((Date.now() - started) / 1000).toFixed(1)} s)`);
     if (child.pid !== undefined) trackServer(this.pidDir, child.pid, server.command, server.version);
-    const closes = Boolean(initialized.agentCapabilities?.sessionCapabilities?.close);
-    this.live = { child, connection, server, closes, authMethods: initialized.authMethods ?? [] };
-    return this.live;
+    return { child, connection, server, authMethods: initialized.authMethods ?? [] };
   }
 
   // ACP leaves it to the client to go when the server answers with a protocol version it doesn't speak.
-  private async initialize(connection: Connection, server: Server, timeoutMs: number): Promise<acp.InitializeResponse> {
+  private async initialize(connection: Connection, server: Server): Promise<acp.InitializeResponse> {
     const clientInfo = { name: 'antigravity-acp-for-copilot', title: 'Antigravity Models', version: this.version };
     const noLocalAccess = { fs: { readTextFile: false, writeTextFile: false }, terminal: false };
     const answer = connection.request<acp.InitializeResponse>('initialize', { protocolVersion: PROTOCOL_VERSION, clientCapabilities: noLocalAccess, clientInfo });
-    const initialized = await within(answer, timeoutMs, `Antigravity's ACP server ${server.version} didn't answer within ${timeoutMs / 1000} s.`);
+    const initialized = await within(answer, START_MS, `Antigravity's ACP server ${server.version} didn't answer within ${START_MS / 1000} s.`);
     if (initialized.protocolVersion !== PROTOCOL_VERSION) {
       throw new AgentError(`Antigravity's ACP server ${server.version} speaks ACP version ${initialized.protocolVersion}; this extension speaks version ${PROTOCOL_VERSION}.`);
     }
@@ -284,7 +272,7 @@ export class Agent implements vscode.Disposable {
     const title = "Downloading Google's Antigravity ACP server";
     return vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title }, async (progress) => {
       let reported = 0;
-      return installServer(this.runtimeDir, (fraction) => {
+      return this.fetchServer((fraction) => {
         const percent = Math.floor(fraction * 100);
         if (percent > reported) progress.report({ increment: percent - reported, message: `${percent}%` });
         reported = Math.max(reported, percent);
@@ -292,32 +280,28 @@ export class Agent implements vscode.Disposable {
     });
   }
 
-  // Its own home keeps the user's global Antigravity MCP servers, rules and skills out of Copilot's
-  // chats; Copilot passes its own. A Python setup from the editor's environment would leak into the
-  // server's bundled Python. With its files unpacked, PyInstaller's own variables point the
-  // unchanged executable at them instead of a fresh temp folder.
-  private env(home: string, server: Server, unpacked: string | undefined): NodeJS.ProcessEnv {
-    const env: NodeJS.ProcessEnv = { ...process.env, GEMINI_HOME: home };
-    delete env.PYTHONHOME;
-    delete env.PYTHONPATH;
-    const model = this.defaultModel();
-    if (model) env.AGY_ACP_DEFAULT_MODEL = model;
-    if (unpacked) Object.assign(env, fastStartEnv(server, unpacked));
-    return env;
+  private async fetchServer(onProgress?: (fraction: number) => void): Promise<Server> {
+    return installServer(this.runtimeDir, await checkedRelease(this.version), onProgress);
   }
 
   // What the server sends the client: session updates, and permission requests it waits on.
   private receive(method: string, params: unknown): unknown {
     const handler = this.handlers.get((params as { sessionId?: string } | undefined)?.sessionId ?? '');
-    if (method === 'session/update') return handler?.update((params as acp.SessionNotification).update);
+    if (method === 'session/update') return this.heard((params as acp.SessionNotification).update, handler);
     if (method === 'session/request_permission') return handler?.permission(params as acp.RequestPermissionRequest) ?? CANCELLED;
     throw new RpcError(METHOD_NOT_FOUND, `Method not found: ${method}`);
   }
 
+  // Every session lists the same skills, among its commands.
+  private heard(update: acp.SessionUpdate, handler: SessionHandler | undefined): void {
+    if (update.sessionUpdate === 'available_commands_update') {
+      this.skills = update.availableCommands.map(({ name, description }) => name.length + description.length + SKILL_PATH_CHARS);
+      this.onSkills?.();
+    }
+    handler?.update(update);
+  }
+
   private onStderr(text: string): void {
-    // The server opens this page itself; logged in case no browser comes up.
-    const link = SIGN_IN_LINK.exec(text)?.[1];
-    if (link) this.log.info(`Google sign-in page: ${link}`);
     for (const line of text.split(/\r?\n/)) if (line.trim()) this.log.trace(line);
   }
 
@@ -326,6 +310,10 @@ export class Agent implements vscode.Disposable {
     rmSync(join(this.pidDir, `${child.pid}-${process.pid}`), { force: true });
     if (this.live?.child !== child) return;
     this.log.warn(error.message);
+    this.ended(error);
+  }
+
+  private ended(error: Error): void {
     this.live = undefined;
     this.running = undefined;
     const handlers = [...this.handlers.values()];
@@ -333,7 +321,7 @@ export class Agent implements vscode.Disposable {
     for (const handler of handlers) handler.exited(error);
   }
 
-  // Its harnesses go down with it.
+  // Its sessions' processes go down with it.
   private stop(child: ChildProcess): void {
     if (child.exitCode !== null || child.pid === undefined) return;
     killTree(child.pid);
@@ -345,19 +333,4 @@ function within<T>(promise: Promise<T>, ms: number, message: string): Promise<T>
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => (timer = setTimeout(() => reject(new AgentError(message)), ms)));
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
-
-// The server saves every session so a chat can resume it; ones untouched for a week are dropped.
-// Other windows share this home, hence going by age.
-function pruneSessionData(home: string): void {
-  const cutoff = Date.now() - SESSION_DATA_DAYS * 24 * 60 * 60 * 1000;
-  for (const dir of ['brain', 'conversations'].map((name) => join(home, 'antigravity-acp', name))) {
-    for (const name of existsSync(dir) ? readdirSync(dir) : []) {
-      try {
-        if (statSync(join(dir, name)).mtimeMs < cutoff) rmSync(join(dir, name), { recursive: true, force: true });
-      } catch {
-        // in use
-      }
-    }
-  }
 }

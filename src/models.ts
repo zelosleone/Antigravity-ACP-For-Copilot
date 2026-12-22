@@ -1,12 +1,29 @@
+import type * as acp from '@agentclientprotocol/sdk';
 import type * as vscode from 'vscode';
-import type { ModelChoice } from './agent.js';
 import { PERMISSION_MODES, type PermissionMode } from './permissions.js';
 
-// The server names each thinking effort of a model as its own entry: "Gemini 3.8 Flash (High)".
-const VARIANT = /^(.+?)\s*\(([^()]+)\)$/;
-// Copilot's prompt budget before the server has reported any context window (usage updates do, from
-// the first reply on); then each model uses its own.
+// Copilot's prompt budget before the server has reported any context window (it does when a chat starts);
+// then each model uses its own.
 const UNREPORTED_WINDOW = 1_048_576;
+
+export type SessionOptions = acp.SessionConfigOption[] | null | undefined;
+
+interface Value {
+  id: string;
+  name: string;
+}
+
+/** One of the server's models, with the thinking efforts it offers and the one it starts with. */
+export interface Model extends Value {
+  efforts: Value[];
+  effort: string;
+}
+
+/** What a session runs on, by the server's own ids; '' leaves it to the server. */
+export interface Choice {
+  model: string;
+  effort: string;
+}
 
 type Option = { enum: string[]; default: string } & Record<string, unknown>;
 
@@ -17,30 +34,38 @@ interface ConfigSchema {
 export type AgyModel = vscode.LanguageModelChatInformation & {
   readonly isBYOK: true;
   readonly configurationSchema: ConfigSchema;
-  /** Antigravity's model id per effort ('' when the model has a single entry). */
-  readonly variants: Record<string, string>;
+  /** The server's own id for the model. */
+  readonly model: string;
 };
 
-/**
- * Copilot gets one model per name, with the server's effort entries as its thinking effort option,
- * in the server's order (the first is the default). Nothing about the models is fixed here: names,
- * ids, efforts and context windows all come from the server.
- */
-export function toModels(choices: readonly ModelChoice[], windows: Readonly<Record<string, number>>): AgyModel[] {
-  const groups = new Map<string, ModelChoice[]>();
-  for (const choice of choices) {
-    const base = VARIANT.exec(choice.name)?.[1] ?? choice.name;
-    groups.set(base, [...(groups.get(base) ?? []), choice]);
-  }
-  return [...groups].map(([base, group]) => {
-    const variants = group.length > 1 ? group.map((choice): [string, string] => [VARIANT.exec(choice.name)![2], choice.id]) : undefined;
-    return toModel(variants ? base : group[0].name, variants ?? [['', group[0].id]], windowOf(group, windows));
-  });
+/** What a session offers in one of ACP's categories (its models, their thinking efforts), and its current pick. */
+export function optionOf(options: SessionOptions, category: 'model' | 'thought_level'): { configId: string; values: Value[]; current: string } | undefined {
+  const option = options?.find((candidate) => candidate.category === category && candidate.type === 'select');
+  if (option?.type !== 'select') return undefined;
+  const entries = option.options.flatMap((entry) => ('group' in entry ? entry.options : [entry]));
+  return { configId: option.id, values: entries.map((entry) => ({ id: entry.value, name: entry.name })), current: option.currentValue };
 }
 
-/** Antigravity's model id for the picked effort, or the model's default effort. */
-export function pickVariant(model: AgyModel, configured: string | undefined): string {
-  return model.variants[configured ?? ''] ?? model.variants[model.configurationSchema.properties.reasoningEffort?.default ?? ''];
+/** The model a session is on, with its efforts. A server without a model picker still answers, with its own default model. */
+export function currentModel(options: SessionOptions): Model {
+  const models = optionOf(options, 'model');
+  const efforts = optionOf(options, 'thought_level') ?? { values: [], current: '' };
+  const picked = models?.values.find((value) => value.id === models.current) ?? { id: '', name: 'Antigravity' };
+  return { ...picked, efforts: efforts.values, effort: efforts.current };
+}
+
+/**
+ * Copilot gets the server's models, each with its efforts as Copilot's thinking effort option. Nothing
+ * about them is fixed here: names, ids, efforts and context windows all come from the server.
+ */
+export function toModels(models: readonly Model[], windows: Readonly<Record<string, number>>): AgyModel[] {
+  return models.map((model) => toModel(model, windowOf(model.id, windows)));
+}
+
+/** The server's model and the picked effort, or the model's default effort. */
+export function pickChoice({ model, configurationSchema }: AgyModel, configured: string | undefined): Choice {
+  const effort = configurationSchema.properties.reasoningEffort;
+  return { model, effort: effort?.enum.find((id) => id === configured) ?? effort?.default ?? '' };
 }
 
 export function pickMode(configured: string | undefined): PermissionMode {
@@ -48,16 +73,14 @@ export function pickMode(configured: string | undefined): PermissionMode {
 }
 
 // The window the server last reported for the model, else for any model.
-function windowOf(group: ModelChoice[], windows: Readonly<Record<string, number>>): number {
-  const own = Math.max(0, ...group.map((choice) => windows[choice.id] ?? 0));
-  return own || Math.max(0, ...Object.values(windows)) || UNREPORTED_WINDOW;
+function windowOf(model: string, windows: Readonly<Record<string, number>>): number {
+  return windows[model] || Math.max(0, ...Object.values(windows)) || UNREPORTED_WINDOW;
 }
 
 // The server reports one context window and no separate output limit. Copilot budgets prompts with
 // maxInputTokens and VS Code shows input plus output as the context size, so the window is all input.
-function toModel(name: string, variants: [string, string][], window: number): AgyModel {
+function toModel({ id: model, name, efforts, effort }: Model, window: number): AgyModel {
   const id = name.toLowerCase().replace(/[^a-z0-9.]+/g, '-').replace(/^-|-$/g, '');
-  const efforts = variants.map(([label]) => label);
   return {
     id,
     name,
@@ -70,20 +93,20 @@ function toModel(name: string, variants: [string, string][], window: number): Ag
     maxOutputTokens: 0,
     capabilities: { toolCalling: true, imageInput: true },
     isBYOK: true,
-    configurationSchema: { properties: { ...(efforts.length > 1 ? { reasoningEffort: effortOption(efforts) } : {}), permissionMode: modeOption() } },
-    variants: Object.fromEntries(variants.map(([label, model]) => [label.toLowerCase(), model])),
+    configurationSchema: { properties: { ...(efforts.length > 1 ? { reasoningEffort: effortOption(efforts, effort) } : {}), permissionMode: modeOption() } },
+    model,
   };
 }
 
 // Copilot's picker shows one option per group next to the model: effort in 'navigation', and
 // permissions in 'tokens', the only other group it shows (normally a context-size choice).
-function effortOption(labels: string[]): Option {
+function effortOption(efforts: Value[], current: string): Option {
   return {
     type: 'string',
     title: 'Thinking Effort',
-    enum: labels.map((label) => label.toLowerCase()),
-    enumItemLabels: labels,
-    default: labels[0].toLowerCase(),
+    enum: efforts.map((effort) => effort.id),
+    enumItemLabels: efforts.map((effort) => effort.name),
+    default: current,
     group: 'navigation',
   };
 }

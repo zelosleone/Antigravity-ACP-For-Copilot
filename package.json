@@ -2,7 +2,7 @@
   "name": "antigravity-acp-for-copilot",
   "displayName": "Antigravity Models (ACP)",
   "description": "Your Google Antigravity plan's Gemini models in Copilot Chat and Lodestar, through Google's official Antigravity ACP server on your machine. Works in VS Code, Antigravity IDE and other VS Code-based editors.",
-  "version": "0.4.5",
+  "version": "0.5.0",
   "type": "module",
   "publisher": "DenizhanDaklr",
   "license": "MIT",
@@ -59,9 +59,10 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./ && node build.mjs",
-    "lint": "eslint src",
+    "lint": "eslint src test",
     "package": "vsce package",
-    "upstream": "node build.mjs upstream && node out/upstream.mjs"
+    "test": "node build.mjs test && vsce package --out out/test/extension.vsix && node out/test/main.mjs",
+    "newest": "node newest.mjs"
   },
   "devDependencies": {
     "@agentclientprotocol/sdk": "1.7.0",
@@ -69,6 +70,7 @@
     "@types/vscode": "1.105.0",
     "@typescript-eslint/eslint-plugin": "8.53.0",
     "@typescript-eslint/parser": "8.53.0",
+    "@vscode/test-electron": "4.0.0",
     "@vscode/vsce": "^4.0.0",
     "esbuild": "0.28.2",
     "eslint": "9.39.2",

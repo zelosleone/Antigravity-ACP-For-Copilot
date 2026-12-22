@@ -1,3 +1,4 @@
 {
-  "entry": ["src/upstream.ts"]
+  "entry": ["src/extension.ts", "test/main.ts", "test/copilot/suite.ts"],
+  "ignoreBinaries": ["tasklist"]
 }

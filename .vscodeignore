@@ -5,9 +5,12 @@
 node_modules/**
 src/**
 build.mjs
+newest.mjs
 eslint.config.js
 package-lock.json
 tsconfig.json
 *.vsix
-out/upstream.mjs
+.vscode-test/**
+out/test/**
+test/**
 knip.json

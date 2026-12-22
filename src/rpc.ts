@@ -42,6 +42,11 @@ export class Connection {
     child.stdout?.setEncoding('utf8').on('data', (chunk: string) => this.read(chunk));
   }
 
+  /** Whether the other side still owes an answer. */
+  get waiting(): boolean {
+    return this.calls.size > 0;
+  }
+
   request<T>(method: string, params: object): Promise<T> {
     if (this.closed) return Promise.reject(this.closed);
     const id = ++this.lastId;
