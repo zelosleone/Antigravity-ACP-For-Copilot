@@ -8,6 +8,7 @@ import { fit, MESSAGE_BYTES, RESULT_BYTES } from './fit.js';
 import { saveText, type Toolset } from './home.js';
 import { optionOf, type Choice, type Model, type SessionOptions } from './models.js';
 import { choose, decide, describe, permits, refusal, type PermissionMode, type Places } from './permissions.js';
+import type { Store } from './store.js';
 import { Catalog, copilotCall, findTool, keyOf, PREFIX } from './tools.js';
 
 // Quiet time is measured per chat: a chat stays active while any of its sessions (its subagents and
@@ -484,7 +485,7 @@ class Reply {
 
 /** Where each chat's sessions stood when they last finished a reply, kept across windows and restarts. */
 class SavedSessions {
-  constructor(private readonly memento: vscode.Memento) {}
+  constructor(private readonly store: Store) {}
 
   get(key: string): Saved | undefined {
     return this.all()[key];
@@ -494,11 +495,11 @@ class SavedSessions {
     if (!key || (!saved && !this.get(key))) return;
     const now = Date.now();
     const kept = Object.entries(this.all()).filter(([other, entry]) => other !== key && now - entry.at < SAVED_MS);
-    void this.memento.update(SAVED_KEY, Object.fromEntries(saved ? [...kept, [key, saved]] : kept));
+    this.store.set(SAVED_KEY, Object.fromEntries(saved ? [...kept, [key, saved]] : kept));
   }
 
   private all(): Record<string, Saved> {
-    return this.memento.get<Record<string, Saved>>(SAVED_KEY, {});
+    return this.store.get<Record<string, Saved>>(SAVED_KEY, {});
   }
 }
 
@@ -593,8 +594,8 @@ export class Sessions implements vscode.Disposable {
   private readonly spares: Spares;
   private readonly timer = setInterval(() => this.sweep(), 60_000);
 
-  constructor(memento: vscode.Memento, onModels: (models: Model[]) => void) {
-    this.saved = new SavedSessions(memento);
+  constructor(store: Store, onModels: (models: Model[]) => void) {
+    this.saved = new SavedSessions(store);
     this.spares = new Spares(onModels);
     this.timer.unref();
   }

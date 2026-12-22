@@ -8,6 +8,7 @@ import { toolsetOf, type Toolset } from './home.js';
 import { pickChoice, pickMode, toModels, type AgyModel, type Model } from './models.js';
 import type { PermissionMode } from './permissions.js';
 import { Sessions, type SpareSetup } from './session.js';
+import { Store } from './store.js';
 
 // The server's last model list and the context windows it reported, shown until it answers again.
 const MODELS_KEY = 'antigravityAcp.models';
@@ -29,6 +30,7 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
   readonly onDidChangeLanguageModelChatInformation = this.changed.event;
   private readonly agents: Record<Toolset, Agent>;
   private readonly bridge = new Bridge();
+  private readonly store: Store;
   private readonly sessions: Sessions;
   private catalog: Model[];
   private models: AgyModel[];
@@ -48,8 +50,9 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
     const agent = (toolset: Toolset) => new Agent(context.globalStorageUri.fsPath, version, toolset, () => this.workspaceDir(), log);
     // Each starts with the first chat that needs it, so normally only one runs.
     this.agents = { copilot: agent('copilot'), antigravity: agent('antigravity') };
-    this.sessions = new Sessions(context.globalState, (models) => this.setCatalog(models));
-    this.catalog = context.globalState.get<Model[]>(MODELS_KEY, []);
+    this.store = new Store(context.globalState);
+    this.sessions = new Sessions(this.store, (models) => this.setCatalog(models));
+    this.catalog = this.store.get<Model[]>(MODELS_KEY, []);
     this.models = toModels(this.catalog, this.windows);
     this.timer.unref();
   }
@@ -87,7 +90,7 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
     const config = options.modelConfiguration ?? options.configuration;
     const settings = { choice: pickChoice(model, config?.reasoningEffort), tools: options.tools ?? [], mode: pickMode(config?.permissionMode) };
     // The next chat's session is made for the same mode, so it can start right away.
-    if (settings.mode !== this.lastMode) void this.context.globalState.update(LAST_MODE_KEY, settings.mode);
+    if (settings.mode !== this.lastMode) this.store.set(LAST_MODE_KEY, settings.mode);
     const context = {
       ...this.setup(settings.mode),
       system: request.system,
@@ -164,11 +167,11 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
   }
 
   private get lastMode(): PermissionMode {
-    return pickMode(this.context.globalState.get<string>(LAST_MODE_KEY));
+    return pickMode(this.store.get(LAST_MODE_KEY, ''));
   }
 
   private get windows(): Record<string, number> {
-    return this.context.globalState.get<Record<string, number>>(WINDOWS_KEY, {});
+    return this.store.get<Record<string, number>>(WINDOWS_KEY, {});
   }
 
   private setup(mode: PermissionMode): SpareSetup {
@@ -193,13 +196,13 @@ export class AntigravityChatProvider implements vscode.LanguageModelChatProvider
   private setCatalog(models: Model[]): void {
     if (JSON.stringify(models) === JSON.stringify(this.catalog)) return;
     this.catalog = models;
-    void this.context.globalState.update(MODELS_KEY, models);
+    this.store.set(MODELS_KEY, models);
     this.render();
   }
 
   private learnWindow(model: string, size: number): void {
     if (this.windows[model] === size) return;
-    void this.context.globalState.update(WINDOWS_KEY, { ...this.windows, [model]: size });
+    this.store.set(WINDOWS_KEY, { ...this.windows, [model]: size });
     this.render();
   }
 

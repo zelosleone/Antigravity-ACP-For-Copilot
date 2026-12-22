@@ -9,6 +9,7 @@ import { homeArgs } from '../../src/home.js';
 import { killTree } from '../../src/processes.js';
 import { Connection, RpcError } from '../../src/rpc.js';
 import type { Server } from '../../src/runtime.js';
+import { Store } from '../../src/store.js';
 import { definitions, SAVED_FILE, script, stringsIn, textOf, type GeminiRequest, type Step } from '../gemini.js';
 import { Chat, copilotTools, heard, image, tool, user, type Settings, type Tool } from './chat.js';
 
@@ -23,6 +24,7 @@ const COMPACT = 'The conversation has grown too large for the context window and
 const COMPACT_COPILOT = 'Please create a detailed summary of the conversation so far. The history is being compacted so moving forward, all conversation history will be removed. ';
 const DOT = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 const workspace = vscode.workspace.workspaceFolders?.[0].uri.fsPath ?? '';
+let memento: vscode.Memento;
 let models: vscode.LanguageModelChat[] = [];
 let announced = false;
 
@@ -333,6 +335,16 @@ const parts: Record<string, Record<string, () => Promise<void>>> = {
       assert.ok(!told(last).includes(REPLAY));
       assert.ok(said(last).includes('Before.'));
     },
+    'keeps what it stores in quick succession': async () => {
+      const store = new Store(memento);
+      for (let i = 0; i < 40; i++) {
+        store.set(`${i}`, i);
+        await sleep(i % 4);
+        store.set(`${i} again`, i);
+        await sleep(25);
+      }
+      await until(() => memento.keys().length === 80, 5000);
+    },
   },
 
   beforeRestart: {
@@ -357,7 +369,8 @@ const parts: Record<string, Record<string, () => Promise<void>>> = {
 };
 
 /** VS Code calls this before it starts the extension under test. */
-export function activate(): void {
+export function activate(context: vscode.ExtensionContext): void {
+  memento = context.globalState;
   vscode.lm.onDidChangeChatModels(() => (announced = true));
   if (AGY_ALONE) void run().then(() => note('Done.'), (error: unknown) => note(String(error))).finally(() => vscode.commands.executeCommand('workbench.action.quit'));
 }
